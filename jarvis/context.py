@@ -6,16 +6,48 @@ import pandas as pd
 
 from jarvis.review_snapshot import review_outcome_label
 
+_ASSISTANT_NOTES = [
+    "NOTES FOR ASSISTANT",
+    "- This is owner-only operational data from RO Guard, Dealer POPPS, and/or RecallPulse.",
+    "- Do not invent RO numbers, VINs, labor ops, percentages, or dollar amounts not listed above.",
+    "- Do not write warranty narratives for Dealer Connect submission.",
+    "- Prefer concise, actionable answers for a warranty or call center manager.",
+]
 
-def build_context(df: pd.DataFrame, metrics: dict) -> str:
+
+def build_context(
+    df: pd.DataFrame,
+    metrics: dict,
+    *,
+    popps_text: str = "",
+    recall_pulse_text: str = "",
+) -> str:
+    parts: list[str] = []
+    review_block = _build_review_context(df, metrics)
+    if review_block:
+        parts.append(review_block)
+    popps_text = str(popps_text or "").strip()
+    if popps_text:
+        parts.append(popps_text)
+    recall_pulse_text = str(recall_pulse_text or "").strip()
+    if recall_pulse_text:
+        parts.append(recall_pulse_text)
+    if not parts:
+        return "No RO Guard, POPPS, or RecallPulse data is loaded."
+    parts.append("\n".join(_ASSISTANT_NOTES))
+    return "\n\n".join(parts)
+
+
+def _build_review_context(df: pd.DataFrame, metrics: dict) -> str:
     if df.empty or not metrics:
-        return "No RO Guard review data is loaded."
+        return ""
 
     lines = [
         "RO GUARD DATA SNAPSHOT (aggregates + recent reviews)",
         "====================================================",
         f"Reviews in scope: {metrics.get('review_count', 0)}",
         f"Average audit score: {metrics.get('avg_score', 0):.1f}",
+        f"Average days to submit: {metrics.get('avg_days_to_submit', 0):.1f}",
         f"Total claim value reviewed: ${metrics.get('total_claim_value', 0):,.2f}",
         f"Protected / hard-stop value flagged: ${metrics.get('protected_value', 0):,.2f}",
         f"Hard stops (job-level count sum): {metrics.get('hard_stop_count', 0)}",
@@ -49,7 +81,7 @@ def build_context(df: pd.DataFrame, metrics: dict) -> str:
                 f"${float(row.get('total_value', 0)):,.0f}"
             )
 
-    weekly = metrics.get("weekly")
+    weekly = metrics.get("weekly_trend")
     if isinstance(weekly, pd.DataFrame) and not weekly.empty:
         lines.extend(["", "RECENT WEEKS"])
         for _, row in weekly.tail(6).iterrows():
@@ -75,12 +107,4 @@ def build_context(df: pd.DataFrame, metrics: dict) -> str:
             f"claim ${float(row.get('total_claim_value') or 0):,.0f} | outcome {outcome}"
         )
 
-    lines.extend([
-        "",
-        "NOTES FOR ASSISTANT",
-        "- This is owner-only operational data from RO Guard.",
-        "- Do not invent RO numbers or dollar amounts not listed above.",
-        "- Do not write warranty narratives for Dealer Connect submission.",
-        "- Prefer concise, actionable answers for a warranty manager.",
-    ])
     return "\n".join(lines)

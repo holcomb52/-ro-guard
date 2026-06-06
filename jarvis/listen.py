@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import atexit
 import os
 import re
 import sys
@@ -14,6 +15,7 @@ from jarvis.assistant import ask_jarvis
 from jarvis.config import (
     AUDIO_SAMPLE_RATE,
     OLLAMA_MODEL,
+    PROJECT_ROOT,
     TTS_VOICE,
     WAKE_ACK_PHRASE,
     WAKE_CHUNK,
@@ -23,13 +25,28 @@ from jarvis.config import (
 )
 from jarvis.context import build_context
 from jarvis.ollama import ping
-from jarvis.supabase_client import load_metrics, load_review_dataframe
+from jarvis.supabase_client import (
+    load_metrics,
+    load_popps_snapshot,
+    load_recall_pulse_snapshot,
+    load_review_dataframe,
+)
 from jarvis.voice import (
+    play_wake_chime,
     record_until_silence,
     speak_aloud,
     transcribe_array,
     wait_for_quiet,
     wake_word_stack_status,
+)
+from jarvis.voice_state import (
+    VOICE_IDLE,
+    VOICE_LISTENING,
+    VOICE_SPEAKING,
+    VOICE_THINKING,
+    VOICE_WAKE,
+    clear_voice_state,
+    write_voice_state,
 )
 
 
@@ -41,10 +58,15 @@ def _strip_wake_phrase(text: str) -> str:
 
 def _load_context_bundle() -> tuple[str, str]:
     df, err = load_review_dataframe()
-    if err:
+    popps_text, popps_err = load_popps_snapshot()
+    recall_text, recall_err = load_recall_pulse_snapshot()
+    if err and not popps_text and not recall_text:
         return "", err
-    metrics = load_metrics(df)
-    return build_context(df, metrics), ""
+    metrics = load_metrics(df) if not df.empty else {}
+    context = build_context(df, metrics, popps_text=popps_text, recall_pulse_text=recall_text)
+    if not context.strip() or context.startswith("No RO Guard"):
+        return "", err or popps_err or recall_err or "No data loaded."
+    return context, popps_err or recall_err
 
 
 def _chunk_to_int16(chunk) -> np.ndarray:
@@ -143,7 +165,7 @@ def _resolve_active_device(explicit: int | None) -> int:
             print(f"WARNING: --device {explicit} is '{name}'")
             print("That is NOT your MacBook microphone.")
             print("Quit Microsoft Teams / Zoom, then run WITHOUT --device:")
-            print("  ./jarvis/listen.sh --debug")
+            print("  ./listen.sh --debug")
             print("=" * 60)
             print("")
         return explicit
@@ -235,7 +257,7 @@ def _mic_permission_help(device: int | None, peak_rms: float) -> None:
     print("Run the mic scanner (tests every device):")
     print("  python3 -m jarvis.scan_mics")
     print("  Then start JARVIS (auto-picks MacBook mic):")
-    print("  ./jarvis/listen.sh --debug")
+    print("  ./listen.sh --debug")
     print("=" * 60)
     print("")
 
@@ -319,7 +341,24 @@ def _wait_for_wake_word(
                 return score
 
 
+def _write_listen_pid() -> None:
+    pid_dir = PROJECT_ROOT / "logs"
+    pid_dir.mkdir(exist_ok=True)
+    pid_file = pid_dir / "listen.pid"
+    pid_file.write_text(str(os.getpid()), encoding="utf-8")
+
+    def _cleanup() -> None:
+        clear_voice_state()
+        try:
+            pid_file.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    atexit.register(_cleanup)
+
+
 def run_listener(*, debug: bool = False, device: int | None = None) -> int:
+    _write_listen_pid()
     ok, msg = wake_word_stack_status()
     if not ok:
         print(msg, file=sys.stderr)
@@ -369,21 +408,23 @@ def run_listener(*, debug: bool = False, device: int | None = None) -> int:
             return 1
         print(f"Mic test OK (peak level {test_peak:.4f}) on device [{active_device}] @ {sample_rate} Hz.\n", flush=True)
 
-    print("JARVIS is listening hands-free on this Mac.")
-    print('Say clearly: "Hey Jarvis" — pause — then your question.')
+    print("JARVIS is listening hands-free on this Mac.", flush=True)
+    print('Say clearly: "Hey Jarvis" — pause — then your question.', flush=True)
     if WAKE_ACK_PHRASE:
-        print(f'When JARVIS hears you, it will say: "{WAKE_ACK_PHRASE}"')
-    print("Tip: speak at normal volume ~1–2 feet from the MacBook.")
-    print("Turn Mac volume up if you do not hear JARVIS speak.")
+        print(f'When JARVIS hears you, it will say: "{WAKE_ACK_PHRASE}"', flush=True)
+    print("Tip: speak at normal volume ~1–2 feet from the MacBook.", flush=True)
+    print("Turn Mac volume up if you do not hear JARVIS speak.", flush=True)
     if debug:
-        print("Debug mode ON — wake scores print every 2 seconds.")
+        print("Debug mode ON — wake scores print every 2 seconds.", flush=True)
     else:
-        print("No response? Restart with: ./jarvis/listen.sh --debug")
-    print("Press Ctrl+C to stop.")
-    print("")
+        print("No response? Restart with: ./listen.sh --debug", flush=True)
+    print("Press Ctrl+C to stop.", flush=True)
+    print("", flush=True)
 
     chat_history: list[dict] = []
     cooldown_until = 0.0
+
+    write_voice_state(VOICE_IDLE, detail="Say Hey Jarvis")
 
     try:
         while True:
@@ -391,6 +432,7 @@ def run_listener(*, debug: bool = False, device: int | None = None) -> int:
                 time.sleep(0.1)
                 continue
 
+            write_voice_state(VOICE_IDLE, detail="Say Hey Jarvis")
             score = _wait_for_wake_word(
                 wake_model,
                 device=active_device,
@@ -400,17 +442,20 @@ def run_listener(*, debug: bool = False, device: int | None = None) -> int:
             cooldown_until = time.monotonic() + 2.0
 
             print(f"Wake word heard ({score:.2f}).", flush=True)
+            write_voice_state(VOICE_WAKE, detail="Wake word heard")
             # Let the wake phrase tail clear before JARVIS speaks.
             wait_for_quiet(
                 samplerate=sample_rate,
                 device=active_device,
             )
             if WAKE_ACK_PHRASE:
+                play_wake_chime()
                 speak_err = speak_aloud(WAKE_ACK_PHRASE, voice=TTS_VOICE)
                 if speak_err:
                     print(speak_err, flush=True)
 
             print("Ask your question now…", flush=True)
+            write_voice_state(VOICE_LISTENING, detail="Recording your question")
             audio, rec_err = record_until_silence(
                 samplerate=sample_rate,
                 device=active_device,
@@ -423,6 +468,7 @@ def run_listener(*, debug: bool = False, device: int | None = None) -> int:
                 continue
 
             print("Transcribing locally (first run may take a minute)…", flush=True)
+            write_voice_state(VOICE_THINKING, detail="Transcribing")
             transcript, tx_err = transcribe_array(
                 audio,
                 samplerate=AUDIO_SAMPLE_RATE,
@@ -442,11 +488,13 @@ def run_listener(*, debug: bool = False, device: int | None = None) -> int:
 
             print(f"You: {question}")
             print("Thinking… (first answer can take up to 30 seconds)", flush=True)
+            write_voice_state(VOICE_THINKING, detail="Thinking")
             answer, ans_err = ask_jarvis(
                 question,
                 context,
                 model=OLLAMA_MODEL,
                 history=chat_history[-6:],
+                spoken=True,
             )
             if ans_err:
                 print(ans_err)
@@ -456,10 +504,14 @@ def run_listener(*, debug: bool = False, device: int | None = None) -> int:
             chat_history.append({"role": "user", "content": question})
             chat_history.append({"role": "assistant", "content": answer})
             print(f"JARVIS: {answer}\n")
+            write_voice_state(VOICE_SPEAKING, detail="Speaking answer")
             speak_aloud(answer, voice=TTS_VOICE)
-            print('Listening again… say "Hey Jarvis".')
+            write_voice_state(VOICE_IDLE, detail="Say Hey Jarvis")
+            print('Listening again — say "Hey Jarvis" for your next question.', flush=True)
+            continue
     except KeyboardInterrupt:
         print("\nJARVIS listener stopped.")
+        clear_voice_state()
         return 0
 
 

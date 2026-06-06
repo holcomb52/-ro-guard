@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# JARVIS-only Python environment — separate from RO Guard / Streamlit Cloud.
+# JARVIS Python environment — standalone project, separate from RO Guard.
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-VENV="$ROOT/jarvis/.venv"
-REQ="$ROOT/jarvis/requirements.txt"
+ROOT="$(cd "$(dirname "$0")" && pwd)"
+VENV="$ROOT/.venv"
+REQ="$ROOT/requirements.txt"
 
 run_py() {
-  if [[ "$(uname -m)" == "arm64" ]]; then
+  if [[ "$(sysctl -n hw.optional.arm64 2>/dev/null || echo 0)" == "1" ]]; then
     arch -arm64 "$@"
   else
     "$@"
@@ -25,7 +25,7 @@ if [[ -d "$VENV" ]] && [[ "${JARVIS_REBUILD_VENV:-}" != "1" ]]; then
   run_py "$VENV/bin/python" -m pip install -r "$REQ" -q
   echo ""
   echo "JARVIS environment ready:"
-  echo "  $ROOT/jarvis/bin/jarvis-python"
+  echo "  $ROOT/bin/jarvis-python"
   exit 0
 fi
 
@@ -37,12 +37,12 @@ fi
 echo "Creating JARVIS virtual environment…"
 run_py "$SYSTEM_PYTHON" -m venv "$VENV"
 
-echo "Installing JARVIS dependencies (isolated from RO Guard)…"
+echo "Installing JARVIS dependencies…"
 run_py "$VENV/bin/python" -m pip install --upgrade pip -q
 run_py "$VENV/bin/python" -m pip install -r "$REQ" -q
 
 echo ""
 echo "JARVIS environment ready:"
-echo "  $ROOT/jarvis/bin/jarvis-python"
+echo "  $ROOT/bin/jarvis-python"
 echo ""
-echo "Next: ./jarvis/build_apps.sh  (or double-click apps in jarvis/apps/)"
+echo "Next: ./build_apps.sh  (or double-click apps in apps/)"

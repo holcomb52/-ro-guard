@@ -1,13 +1,13 @@
-[client]
-# Dealership users get viewer mode from app code; owner gets developer mode at runtime.
-toolbarMode = "auto"
+[theme]
+base = "dark"
+primaryColor = "#00d4ff"
+backgroundColor = "#050810"
+secondaryBackgroundColor = "#081428"
+textColor = "#d8ecff"
+font = "sans serif"
+
+[server]
+headless = true
 
 [browser]
 gatherUsageStats = false
-
-[theme]
-base = "dark"
-primaryColor = "#3b82f6"
-backgroundColor = "#02070d"
-secondaryBackgroundColor = "#071322"
-textColor = "#f8fbff"

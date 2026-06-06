@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import platform
+import re
 import subprocess
 import tempfile
 import wave
@@ -12,6 +13,57 @@ from pathlib import Path
 import numpy as np
 
 _whisper_models: dict[str, object] = {}
+_installed_voices: list[str] | None = None
+
+# Best-first macOS voices for JARVIS (British/mature voices first).
+_VOICE_PREFERENCE = (
+    "Daniel (Enhanced)",
+    "Daniel",
+    "Reed (English (US))",
+    "Reed (English (UK))",
+    "Alex",
+    "Karen",
+    "Moira",
+    "Samantha (Enhanced)",
+    "Samantha",
+    "Allison",
+    "Ava",
+    "Zoe",
+)
+
+
+def _digits_for_speech(number_text: str) -> str:
+    digits = re.sub(r"\D", "", number_text)
+    if not digits:
+        return number_text
+    return " ".join(digits)
+
+
+def format_text_for_speech(text: str) -> str:
+    """Make RO numbers read digit-by-digit (547860), not as 547,860 (hundreds of thousands)."""
+    if not text:
+        return text
+
+    def _ro_label(match: re.Match[str]) -> str:
+        return f"{match.group(1)}{_digits_for_speech(match.group(2))}"
+
+    spoken = str(text)
+    spoken = re.sub(
+        r"(?i)\b((?:RO|R\.O\.|repair order(?: number)?)\s*#?\s*)(\d[\d,]*)",
+        _ro_label,
+        spoken,
+    )
+    spoken = re.sub(
+        r"(?<!\$)\b(\d{1,3}(?:,\d{3})+)\b",
+        lambda m: _digits_for_speech(m.group(1)),
+        spoken,
+    )
+    spoken = re.sub(
+        r"(?<!\$)\b(\d{5,8})\b",
+        lambda m: _digits_for_speech(m.group(1)),
+        spoken,
+    )
+    return spoken
 
 
 def wake_word_stack_status() -> tuple[bool, str]:
@@ -21,7 +73,7 @@ def wake_word_stack_status() -> tuple[bool, str]:
     except ImportError:
         return False, (
             "Hands-free mode needs `openwakeword` and `sounddevice`. Run: "
-            "`python3 -m pip install -r jarvis/requirements.txt`"
+            "`python3 -m pip install -r requirements.txt`"
         )
     return True, "Wake word listener ready (say “Hey Jarvis”)."
 
@@ -32,7 +84,7 @@ def voice_stack_status() -> tuple[bool, str]:
     except ImportError:
         return False, (
             "Voice input needs `faster-whisper`. Run: "
-            "`python3 -m pip install -r jarvis/requirements.txt` "
+            "`python3 -m pip install -r requirements.txt` "
             "and `brew install ffmpeg` if transcription fails."
         )
     return True, "Local voice (Whisper on CPU) is available."
@@ -111,7 +163,32 @@ def transcribe_array(
         return "", "I didn't catch the question — speak a little louder after I'm listening."
     # Quiet mics confuse Whisper; normalize before STT.
     mono = np.clip(mono * (0.85 / peak), -1.0, 1.0)
-    return transcribe_audio(float32_to_wav_bytes(mono, samplerate=samplerate), model_size=model_size)
+
+    ok, err = voice_stack_status()
+    if not ok:
+        return "", err
+
+    try:
+        import warnings
+
+        model = _get_whisper_model(model_size)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            segments, _info = model.transcribe(
+                mono,
+                beam_size=1,
+                language="en",
+                vad_filter=False,
+            )
+        text = " ".join(seg.text.strip() for seg in segments if seg.text.strip()).strip()
+        if not text:
+            return "", "Could not understand — try asking again right after I'm listening."
+        return text, ""
+    except Exception as exc:
+        hint = ""
+        if "ffmpeg" in str(exc).lower():
+            hint = " Install ffmpeg: `brew install ffmpeg`"
+        return "", f"Transcription failed: {exc}.{hint}"
 
 
 def wait_for_quiet(
@@ -230,41 +307,118 @@ def play_wake_chime() -> None:
             return
 
 
-def speak_aloud(text: str, *, voice: str = "Samantha") -> str:
+def _load_installed_voices() -> list[str]:
+    global _installed_voices
+    if _installed_voices is not None:
+        return _installed_voices
+    if platform.system() != "Darwin":
+        _installed_voices = ["Daniel"]
+        return _installed_voices
+    try:
+        result = subprocess.run(
+            ["say", "-v", "?"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=True,
+        )
+        voices: list[str] = []
+        seen: set[str] = set()
+        for line in result.stdout.splitlines():
+            match = re.match(r"^(.+?)\s+([a-z]{2}_[A-Z]{2,3})\b", line.strip())
+            if not match:
+                continue
+            name = match.group(1).strip()
+            if name and name not in seen:
+                voices.append(name)
+                seen.add(name)
+        _installed_voices = voices
+    except Exception:
+        _installed_voices = ["Daniel", "Samantha"]
+    return _installed_voices
+
+
+def resolve_tts_voice(preferred: str | None = None) -> str:
+    installed = set(_load_installed_voices())
+    choice = (preferred or "").strip()
+    if choice and choice in installed:
+        return choice
+    for name in _VOICE_PREFERENCE:
+        if name in installed:
+            return name
+    return next(iter(installed), "Daniel")
+
+
+def list_mac_voices() -> list[str]:
+    installed = _load_installed_voices()
+    ordered = [v for v in _VOICE_PREFERENCE if v in installed]
+    for name in installed:
+        if name not in ordered:
+            ordered.append(name)
+    return ordered[:12] or ["Daniel"]
+
+
+def _say_args(*, voice: str, rate: int) -> list[str]:
+    return ["say", "-v", voice, "-r", str(rate)]
+
+
+def speak_aloud(text: str, *, voice: str | None = None, rate: int | None = None) -> str:
     """Speak through Mac speakers. Returns error message or empty string."""
     if platform.system() != "Darwin":
         return "Spoken replies use macOS and work on Mac only."
-    clean = " ".join(str(text or "").split())
+
+    from jarvis.config import TTS_RATE, TTS_VOICE
+
+    resolved_voice = resolve_tts_voice(voice or TTS_VOICE or None)
+    speech_rate = TTS_RATE if rate is None else rate
+    clean = format_text_for_speech(" ".join(str(text or "").split()))
     if not clean:
         return "Nothing to speak."
-    if len(clean) > 1200:
-        clean = clean[:1197] + "…"
+    if len(clean) > 900:
+        clean = _trim_for_speech(clean, max_chars=900)
     try:
-        subprocess.run(["say", "-v", voice, clean], check=True, timeout=120)
+        subprocess.run(
+            [*_say_args(voice=resolved_voice, rate=speech_rate), clean],
+            check=True,
+            timeout=120,
+        )
         return ""
     except Exception as exc:
         return str(exc)
 
 
-def speak_text(text: str, *, voice: str = "Samantha") -> tuple[bytes | None, str]:
+def _trim_for_speech(text: str, *, max_chars: int) -> str:
+    if len(text) <= max_chars:
+        return text
+    chunk = text[:max_chars]
+    for sep in (". ", "? ", "! "):
+        idx = chunk.rfind(sep)
+        if idx > max_chars // 2:
+            return chunk[: idx + len(sep)].strip()
+    return chunk.rstrip() + "…"
+
+
+def speak_text(text: str, *, voice: str | None = None, rate: int | None = None) -> tuple[bytes | None, str]:
     """macOS `say` — local text-to-speech. Returns AIFF bytes for playback."""
     if platform.system() != "Darwin":
         return None, "Spoken replies use macOS `say` and work on Mac only."
 
-    clean = " ".join(str(text or "").split())
+    from jarvis.config import TTS_RATE, TTS_VOICE
+
+    resolved_voice = resolve_tts_voice(voice or TTS_VOICE or None)
+    speech_rate = TTS_RATE if rate is None else rate
+    clean = format_text_for_speech(" ".join(str(text or "").split()))
     if not clean:
         return None, "Nothing to speak."
-
-    # Keep responses short for TTS latency.
-    if len(clean) > 1200:
-        clean = clean[:1197] + "…"
+    if len(clean) > 900:
+        clean = _trim_for_speech(clean, max_chars=900)
 
     tmp_path = None
     try:
         with tempfile.NamedTemporaryFile(suffix=".aiff", delete=False) as tmp:
             tmp_path = tmp.name
         subprocess.run(
-            ["say", "-v", voice, "-o", tmp_path, clean],
+            [*_say_args(voice=resolved_voice, rate=speech_rate), "-o", tmp_path, clean],
             check=True,
             timeout=120,
         )
@@ -280,25 +434,7 @@ def speak_text(text: str, *, voice: str = "Samantha") -> tuple[bytes | None, str
             Path(tmp_path).unlink(missing_ok=True)
 
 
-def list_mac_voices() -> list[str]:
-    if platform.system() != "Darwin":
-        return ["Samantha"]
-    try:
-        result = subprocess.run(
-            ["say", "-v", "?"],
-            capture_output=True,
-            text=True,
-            timeout=10,
-            check=True,
-        )
-        voices = []
-        seen = set()
-        for line in result.stdout.splitlines():
-            name = line.split(" ", 1)[0].strip()
-            if name and name not in seen:
-                voices.append(name)
-                seen.add(name)
-        preferred = [v for v in voices if v in ("Samantha", "Alex", "Daniel", "Karen")]
-        return preferred or voices[:8] or ["Samantha"]
-    except Exception:
-        return ["Samantha", "Alex", "Daniel"]
+def default_tts_voice() -> str:
+    from jarvis.config import TTS_VOICE
+
+    return resolve_tts_voice(TTS_VOICE or None)

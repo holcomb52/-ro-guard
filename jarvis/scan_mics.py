@@ -93,7 +93,7 @@ def main() -> int:
     print(f"Working device: [{best_idx}] {best_name}")
     print("")
     print("Start JARVIS with:")
-    print(f"  ./jarvis/listen.sh --debug --device {best_idx}")
+    print(f"  ./listen.sh --debug --device {best_idx}")
     return 0
 
 

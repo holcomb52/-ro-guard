@@ -23,24 +23,22 @@ def review_outcome_label(first_pass_paid, rejected, paid_after_rejection=0) -> s
 def load_reviews(supabase, limit: int = 5000) -> pd.DataFrame:
     if supabase is None:
         return pd.DataFrame()
-    try:
-        response = (
-            supabase.table("reviews")
-            .select("*")
-            .order("created_at", desc=True)
-            .limit(limit)
-            .execute()
-        )
-        rows = response.data or []
-        if not rows:
-            return pd.DataFrame()
-        df = pd.DataFrame(rows)
-        for col in ("first_pass_paid", "rejected", "paid_after_rejection", "time_bypass"):
-            if col in df.columns:
-                df[col] = df[col].fillna(False).astype(int)
-        return df
-    except Exception:
+    response = (
+        supabase.table("reviews")
+        .select("*")
+        .order("created_at", desc=True)
+        .order("id", desc=True)
+        .limit(limit)
+        .execute()
+    )
+    rows = response.data or []
+    if not rows:
         return pd.DataFrame()
+    df = pd.DataFrame(rows)
+    for col in ("first_pass_paid", "rejected", "paid_after_rejection", "time_bypass"):
+        if col in df.columns:
+            df[col] = df[col].fillna(False).astype(int)
+    return df
 
 
 def normalize_reviews_dataframe(df: pd.DataFrame) -> pd.DataFrame:
@@ -98,6 +96,7 @@ def compute_roi_metrics(
         "protected_value": 0.0,
         "total_claim_value": 0.0,
         "avg_score": 0.0,
+        "avg_days_to_submit": 0.0,
         "first_pass_pct": 0.0,
         "first_pass_pct_resolved": 0.0,
         "first_pass_count": 0,
@@ -126,6 +125,8 @@ def compute_roi_metrics(
     protected = float(data.get("hard_stop_value", pd.Series([0])).sum())
     total_claim = float(data.get("total_claim_value", pd.Series([0])).sum())
     avg_score = float(data.get("score", pd.Series([0])).mean())
+    days_series = pd.to_numeric(data.get("days_to_submit", 0), errors="coerce").fillna(0)
+    avg_days_to_submit = float(days_series.mean()) if len(days_series) else 0.0
     hard_stops = int(data.get("hard_stop_count", pd.Series([0])).sum())
     warnings = int(data.get("warning_count", pd.Series([0])).sum())
 
@@ -207,6 +208,7 @@ def compute_roi_metrics(
         "protected_value": protected,
         "total_claim_value": total_claim,
         "avg_score": avg_score,
+        "avg_days_to_submit": avg_days_to_submit,
         "first_pass_pct": first_pass_pct,
         "first_pass_pct_resolved": first_pass_pct_resolved,
         "first_pass_count": first_pass_count,

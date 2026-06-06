@@ -11,6 +11,7 @@ def ask_jarvis(
     *,
     model: str,
     history: list[dict] | None = None,
+    spoken: bool = False,
 ) -> tuple[str, str]:
     """Return (answer, error)."""
     prompt = str(prompt or "").strip()
@@ -18,6 +19,11 @@ def ask_jarvis(
         return "", "Ask a question first."
 
     llm_messages = [{"role": "system", "content": SYSTEM_PROMPT}]
+    if spoken:
+        llm_messages[0]["content"] += (
+            "\n\nVOICE MODE: Reply in 2–4 short, natural spoken sentences. "
+            "No bullet points, markdown, or lists. Sound calm and confident, not chatty."
+        )
     for item in history or []:
         role = item.get("role")
         content = str(item.get("content") or "").strip()

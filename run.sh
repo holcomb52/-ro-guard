@@ -1,11 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
-cd "$(dirname "$0")"
-
-if [[ ! -f .env ]]; then
-  echo "Missing .env — copy .env.example to .env and add your Supabase credentials."
-  exit 1
+ROOT="$(cd "$(dirname "$0")" && pwd)"
+if [[ -f "$ROOT/chat/start.sh" ]]; then
+  CHAT_START="$ROOT/chat/start.sh"
+else
+  CHAT_START="$(cd "$ROOT/../chat" && pwd)/start.sh"
 fi
-
-python3 -m pip install -r requirements.txt
-python3 -m streamlit run app.py --server.port 8531
+exec bash "$CHAT_START"

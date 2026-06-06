@@ -1,0 +1,17 @@
+[theme]
+base = "dark"
+primaryColor = "#00d4ff"
+backgroundColor = "#050810"
+secondaryBackgroundColor = "#081428"
+textColor = "#d8ecff"
+font = "sans serif"
+
+[server]
+headless = true
+# Avoid reload crashes when jarvis/ files change on disk.
+fileWatcherType = "none"
+enableCORS = false
+enableXsrfProtection = false
+
+[browser]
+gatherUsageStats = false

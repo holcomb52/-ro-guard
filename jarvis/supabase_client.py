@@ -4,34 +4,238 @@ from __future__ import annotations
 
 import pandas as pd
 
-from jarvis.config import REVIEW_LIMIT, SUPABASE_KEY, SUPABASE_URL
+from jarvis.cloud_snapshot import cache_note, load_snapshot, rows_to_df, save_snapshot
+from jarvis.config import (
+    DECLINED_SERVICE_LIMIT,
+    RECALLPULSE_LIMIT,
+    RECALLPULSE_SUPABASE_KEY,
+    RECALLPULSE_SUPABASE_URL,
+    REVIEW_LIMIT,
+    SUPABASE_KEY,
+    SUPABASE_URL,
+)
+from jarvis.popps_snapshot import load_active_popps_bundle, load_popps_context
+from jarvis.recall_pulse_snapshot import (
+    compute_declined_metrics,
+    compute_recall_metrics,
+    format_declined_service_context,
+    format_recall_pulse_context,
+    load_recall_pulse_bundle,
+    load_recall_pulse_context,
+    normalize_call_logs_dataframe,
+    normalize_declined_dataframe,
+    normalize_recalls_dataframe,
+)
 from jarvis.review_snapshot import compute_roi_metrics, load_reviews, normalize_reviews_dataframe
+from jarvis.supabase_rest import SupabaseRestClient
 
 
-def get_client():
-    if not SUPABASE_URL or not SUPABASE_KEY:
+def _rest_client(url: str, key: str) -> SupabaseRestClient | None:
+    if not url or not key:
         return None
-    try:
-        from supabase import create_client
-    except ImportError:
-        return None
-    return create_client(SUPABASE_URL, SUPABASE_KEY)
+    return SupabaseRestClient(base_url=url, api_key=key)
+
+
+def get_client() -> SupabaseRestClient | None:
+    return _rest_client(SUPABASE_URL, SUPABASE_KEY)
+
+
+def get_recallpulse_client() -> SupabaseRestClient | None:
+    return _rest_client(RECALLPULSE_SUPABASE_URL, RECALLPULSE_SUPABASE_KEY)
+
+
+def _connection_error_hint(exc: Exception) -> str:
+    msg = str(exc).lower()
+    if any(
+        token in msg
+        for token in (
+            "connection refused",
+            "errno 61",
+            "nodename nor servname",
+            "network is unreachable",
+            "timed out",
+            "temporary failure in name resolution",
+            "could not resolve host",
+        )
+    ):
+        return (
+            "Could not reach Supabase. Double-click **JARVIS Sync Data** on your Desktop, "
+            "then click **Refresh data**."
+        )
+    if any(token in msg for token in ("401", "403", "jwt", "permission", "forbidden")):
+        return "Check API keys in `jarvis/.env`, then run **JARVIS Sync Data**."
+    return "Run **JARVIS Sync Data** on your Desktop, then click **Refresh data**."
+
+
+def _load_reviews_from_cache(live_err: str) -> tuple[pd.DataFrame, str]:
+    snap = load_snapshot()
+    df = rows_to_df(snap.get("ro_reviews"))
+    if df.empty:
+        return df, live_err
+    return normalize_reviews_dataframe(df), cache_note(snap)
+
+
+def _load_recall_from_cache(live_err: str):
+    snap = load_snapshot()
+    recalls = normalize_recalls_dataframe(rows_to_df(snap.get("recallpulse_recalls")))
+    calls = normalize_call_logs_dataframe(rows_to_df(snap.get("recallpulse_calls")))
+    activity = rows_to_df(snap.get("recallpulse_activity"))
+    declined = normalize_declined_dataframe(rows_to_df(snap.get("recallpulse_declined")))
+    if recalls.empty and declined.empty:
+        return (
+            pd.DataFrame(),
+            pd.DataFrame(),
+            pd.DataFrame(),
+            pd.DataFrame(),
+            {},
+            {},
+            live_err,
+        )
+    recall_metrics = dict(snap.get("recallpulse_recall_metrics") or {})
+    declined_metrics = dict(snap.get("recallpulse_declined_metrics") or {})
+    if not recall_metrics and not recalls.empty:
+        recall_metrics = compute_recall_metrics(recalls, calls, activity, declined)
+    if not declined_metrics and not declined.empty:
+        declined_metrics = compute_declined_metrics(declined, calls, activity)
+    note = cache_note(snap)
+    if live_err:
+        note = f"{note} Live fetch failed: {live_err}"
+    return recalls, calls, activity, declined, recall_metrics, declined_metrics, note
+
+
+def _save_recall_snapshot(
+    recalls: pd.DataFrame,
+    calls: pd.DataFrame,
+    activity: pd.DataFrame,
+    declined: pd.DataFrame,
+    recall_metrics: dict,
+    declined_metrics: dict,
+) -> None:
+    snap = load_snapshot()
+    snap.update(
+        {
+            "recallpulse_recalls": recalls.to_dict(orient="records"),
+            "recallpulse_calls": calls.to_dict(orient="records"),
+            "recallpulse_activity": activity.to_dict(orient="records"),
+            "recallpulse_declined": declined.to_dict(orient="records"),
+            "recallpulse_recall_metrics": recall_metrics,
+            "recallpulse_declined_metrics": declined_metrics,
+        }
+    )
+    save_snapshot(snap)
 
 
 def load_review_dataframe():
+    snap = load_snapshot()
+    if snap.get("ro_reviews"):
+        cached_df, cached_err = _load_reviews_from_cache("")
+        if not cached_df.empty:
+            return cached_df, cached_err
     client = get_client()
     if client is None:
-        return pd.DataFrame(), "Supabase is not configured. Copy RO Guard `.env` or set SUPABASE_URL + SUPABASE_KEY."
+        return _load_reviews_from_cache(
+            "Supabase is not configured. Set SUPABASE_URL + SUPABASE_KEY in `.env`."
+        )
     try:
+        probe = client.table("reviews").select("id", count="exact").limit(1).execute()
+        total = int(probe.count or 0)
         df = load_reviews(client, limit=REVIEW_LIMIT)
     except Exception as exc:
-        return pd.DataFrame(), f"Could not load reviews: {exc}"
+        cached_df, cached_err = _load_reviews_from_cache(
+            f"RO Guard Supabase connection failed. {_connection_error_hint(exc)} Detail: {exc}"
+        )
+        return cached_df, cached_err
     if df.empty:
-        return df, "No reviews found in Supabase yet."
-    return normalize_reviews_dataframe(df), ""
+        if total > 0:
+            return df, f"Supabase has {total:,} reviews but none loaded — try **Refresh data**."
+        cached_df, cached_err = _load_reviews_from_cache("")
+        if not cached_df.empty:
+            return cached_df, cached_err
+        return df, "No reviews in Supabase yet. Run audits in RO Shield and sync."
+    df = normalize_reviews_dataframe(df)
+    snap = load_snapshot()
+    snap["ro_reviews"] = df.to_dict(orient="records")
+    save_snapshot(snap)
+    return df, ""
 
 
 def load_metrics(df: pd.DataFrame) -> dict:
     if df.empty:
         return {}
     return compute_roi_metrics(df)
+
+
+def load_popps_snapshot() -> tuple[str, str]:
+    client = get_client()
+    if client is None:
+        return "", ""
+    return load_popps_context(client)
+
+
+def load_popps_bundle() -> tuple[dict | None, dict, dict, str]:
+    client = get_client()
+    if client is None:
+        return None, {}, {}, ""
+    entry, library, reviews, err = load_active_popps_bundle(client)
+    return entry, library, reviews, err
+
+
+def load_recall_pulse_dataframe():
+    client = get_recallpulse_client()
+    if client is None:
+        recalls, calls, _, _, _, _, err = _load_recall_from_cache("RecallPulse not configured.")
+        return recalls, calls, err
+    recalls, calls, _a, _d, _rm, _dm, err = load_recall_pulse_bundle(client)
+    if err and recalls.empty:
+        recalls, calls, _, _, _, _, err = _load_recall_from_cache(err)
+    return recalls, calls, err
+
+
+def load_recall_pulse_snapshot() -> tuple[str, str]:
+    snap = load_snapshot()
+    if snap.get("recallpulse_recalls") or snap.get("recallpulse_declined"):
+        recalls, calls, _a, declined, _rm, _dm, err = _load_recall_from_cache("")
+        if not recalls.empty or not declined.empty:
+            recall_metrics = compute_recall_metrics(recalls, calls, _a, declined) if not recalls.empty else {}
+            declined_metrics = compute_declined_metrics(declined, calls, _a) if not declined.empty else {}
+            text = format_recall_pulse_context(recalls, recall_metrics, call_logs=calls, activity=_a)
+            if not declined.empty:
+                text = f"{text}\n\n{format_declined_service_context(declined, declined_metrics, call_logs=calls)}"
+            return text, err
+    client = get_recallpulse_client()
+    if client is None:
+        recalls, calls, _a, declined, _rm, _dm, err = _load_recall_from_cache("")
+        if recalls.empty and declined.empty:
+            return "", err
+        recall_metrics = compute_recall_metrics(recalls, calls, _a, declined) if not recalls.empty else {}
+        declined_metrics = compute_declined_metrics(declined, calls, _a) if not declined.empty else {}
+        text = format_recall_pulse_context(recalls, recall_metrics, call_logs=calls, activity=_a)
+        if not declined.empty:
+            text = f"{text}\n\n{format_declined_service_context(declined, declined_metrics, call_logs=calls)}"
+        return text, err
+    return load_recall_pulse_context(client)
+
+
+def load_recall_pulse_full_bundle():
+    snap = load_snapshot()
+    if snap.get("recallpulse_recalls") or snap.get("recallpulse_declined"):
+        cached = _load_recall_from_cache("")
+        if not cached[0].empty or not cached[3].empty:
+            return cached
+    client = get_recallpulse_client()
+    if client is None:
+        return _load_recall_from_cache("RecallPulse Supabase is not configured.")
+    try:
+        recalls, calls, activity, declined, recall_metrics, declined_metrics, err = load_recall_pulse_bundle(
+            client,
+            recall_limit=RECALLPULSE_LIMIT,
+            declined_limit=DECLINED_SERVICE_LIMIT,
+        )
+    except Exception as exc:
+        return _load_recall_from_cache(
+            f"RecallPulse could not reach Supabase. {_connection_error_hint(exc)} Detail: {exc}"
+        )
+    if not recalls.empty or not declined.empty:
+        _save_recall_snapshot(recalls, calls, activity, declined, recall_metrics, declined_metrics)
+        return recalls, calls, activity, declined, recall_metrics, declined_metrics, err
+    return _load_recall_from_cache(err or "Live RecallPulse fetch returned no rows.")
