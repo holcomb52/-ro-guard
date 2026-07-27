@@ -42,7 +42,7 @@ FREQUENCY_LABELS = {
 }
 
 FREQUENCY_HELP = {
-    "daily": "Sent every morning for the previous calendar day.",
+    "daily": "Sent every morning covering the prior rolling 7 days (yesterday plus the 6 days before).",
     "monthly": "Sent on the 1st of each month for the prior calendar month.",
     "yearly": "Sent on January 1 for the prior calendar year.",
 }
@@ -390,9 +390,17 @@ def report_period_for_frequency(frequency: str, reference: date | None = None) -
     ref = reference or date.today()
     frequency = str(frequency or "").strip().lower()
     if frequency == "daily":
-        day = ref - timedelta(days=1)
-        label = f"Daily report — {day.strftime('%B %d, %Y')}"
-        return day, day, label
+        # Rolling 7 complete days ending yesterday (inclusive).
+        end = ref - timedelta(days=1)
+        start = end - timedelta(days=6)
+        if start.year != end.year:
+            range_text = f"{start.strftime('%b %d, %Y')} – {end.strftime('%b %d, %Y')}"
+        elif start.month != end.month:
+            range_text = f"{start.strftime('%b %d')} – {end.strftime('%b %d, %Y')}"
+        else:
+            range_text = f"{start.strftime('%b %d')} – {end.strftime('%d, %Y')}"
+        label = f"Rolling 7-day report — {range_text}"
+        return start, end, label
     if frequency == "monthly":
         first_of_month = ref.replace(day=1)
         end = first_of_month - timedelta(days=1)
