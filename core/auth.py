@@ -229,6 +229,9 @@ def clear_auth_session() -> None:
         st.session_state.pop(key, None)
     for key in ("current_person_id", "current_person_name", "current_person_role", "current_person_roles"):
         st.session_state.pop(key, None)
+    # Land on Morning Briefing after the next sign-in.
+    st.session_state.pop("main_section_nav", None)
+    st.session_state.pop("_rg_last_section", None)
     try:
         from .popps_report import clear_popps_session_state
 

@@ -13,6 +13,7 @@ SECTION_NAV_GROUPS: list[tuple[str, list[str]]] = [
     (
         "Daily workspace",
         [
+            "Morning Briefing",
             "Review",
             "Pending Claims",
             "ROI Dashboard",
@@ -40,6 +41,11 @@ SECTION_NAV_GROUPS: list[tuple[str, list[str]]] = [
 ]
 
 SECTION_NAV_META: dict[str, dict[str, str]] = {
+    "Morning Briefing": {
+        "icon": "☀️",
+        "toast": "Morning Briefing — today’s warranty priorities",
+        "tag": "Briefing",
+    },
     "Review": {
         "icon": "🔍",
         "toast": "Review — scan ROs and run warranty audits",

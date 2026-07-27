@@ -5817,6 +5817,16 @@ def _render_review_job_panel(
     return job, time_bypass, time_bypass_user
 
 
+def render_morning_briefing_tab():
+    from core.morning_briefing import render_morning_briefing
+
+    render_morning_briefing(
+        supabase=supabase,
+        reviews_df=load_reviews(),
+        is_warranty_admin=user_has_role("Warranty Admin"),
+    )
+
+
 def render_pending_claims():
     from core.ui_polish import render_section_hero
 
@@ -9870,6 +9880,7 @@ def main():
     bind_stellantis_runtime_config(supabase)
 
     tab_entries: list[tuple[str, callable]] = [
+        ("Morning Briefing", render_morning_briefing_tab),
         ("Review", render_review),
         ("Pending Claims", render_pending_claims),
         ("ROI Dashboard", render_roi_dashboard),
