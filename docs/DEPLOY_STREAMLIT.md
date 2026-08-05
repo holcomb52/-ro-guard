@@ -105,6 +105,14 @@ Usually one of:
 | **Supabase schema** | Run `docs/SUPABASE_SCHEMA.sql` in Supabase SQL Editor |
 | **Import failed on Cloud** | **Manage app** → **Logs** — look for `ModuleNotFoundError` |
 
+### "Oh no. Error running app" / `GZipResponder.__init__` missing argument
+
+Community Cloud is on a new Python/Starlette stack. Fix in this order:
+
+1. **Manage app** → **Settings** → **General** (or **Advanced settings**) → set **Python version** to **3.12** → **Save** → **Reboot**.
+2. Confirm `requirements.txt` pins `starlette>=0.46.0,<1.0.0` (already in this repo) and reboot after that push lands.
+3. Hard-refresh the browser (`Cmd+Shift+R`).
+
 ### Secrets template (paste exact live URL from browser)
 
 ```toml

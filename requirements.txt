@@ -1,4 +1,7 @@
-streamlit>=1.35.0
+streamlit>=1.48.0,<1.62
+# Starlette 1.x changed GZipResponder to require thread_minimum_size; Streamlit's
+# MediaAwareGZipMiddleware does not pass it yet and crashes on Community Cloud.
+starlette>=0.46.0,<1.0.0
 pandas>=2.0.0
 PyPDF2>=3.0.0
 supabase>=2.0.0
