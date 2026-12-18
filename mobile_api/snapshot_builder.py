@@ -353,7 +353,7 @@ def build_mobile_snapshot(
 
     total_reviews = int(metrics.get("total_review_count", len(df) if df is not None and not df.empty else 0))
 
-    return {
+    payload = {
         "schema_version": SNAPSHOT_SCHEMA_VERSION,
         "updated_at": datetime.now(timezone.utc).isoformat(),
         "home": {
@@ -426,3 +426,13 @@ def build_mobile_snapshot(
             "fixed_ops_hub": foh_url,
         },
     }
+    # Counts only. A missing key or a failed read must not fail the snapshot.
+    try:
+        from jarvis.diagnostic_pods_snapshot import diagnostic_pods_counts_summary
+
+        pods_summary = diagnostic_pods_counts_summary()
+    except Exception:
+        pods_summary = None
+    if isinstance(pods_summary, dict):
+        payload["pods"] = pods_summary
+    return payload

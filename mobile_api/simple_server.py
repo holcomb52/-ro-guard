@@ -9,6 +9,7 @@ from typing import Any, Optional
 from urllib.parse import parse_qs, urlparse
 
 from mobile_api.snapshot_builder import build_mobile_snapshot
+from jarvis.diagnostic_pods_snapshot import diagnostic_pods_http_payload
 from jarvis.payroll_snapshot import build_payroll_mobile_snapshot
 from jarvis.tool_room_snapshot import (
     build_tool_room_mobile_snapshot,
@@ -97,6 +98,15 @@ class MobileAPIHandler(BaseHTTPRequestHandler):
             except Exception as exc:
                 self._send_json(500, {"detail": str(exc)})
             return
+        if path == "/v1/pods":
+            if self._check_key() == "denied":
+                return
+            try:
+                status, payload = diagnostic_pods_http_payload()
+                self._send_json(status, payload)
+            except Exception as exc:
+                self._send_json(500, {"detail": str(exc)})
+            return
         if path == "/v1/payroll":
             if self._check_key() == "denied":
                 return
@@ -176,6 +186,7 @@ def main() -> None:
     print(f"Ops Command API listening on 0.0.0.0:{PORT}")
     print(f"  health:    /health")
     print(f"  snapshot:  /v1/snapshot")
+    print(f"  pods:      /v1/pods")
     print(f"  tool-room: /v1/tool-room")
     if not API_KEY:
         print("Warning: MOBILE_API_KEY not set — API is open on this network.")

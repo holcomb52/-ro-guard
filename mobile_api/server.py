@@ -5,7 +5,9 @@ from typing import Optional
 
 from fastapi import FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 
+from jarvis.diagnostic_pods_snapshot import diagnostic_pods_http_payload
 from mobile_api.snapshot_builder import build_mobile_snapshot
 
 API_KEY = os.getenv("MOBILE_API_KEY", "").strip()
@@ -37,3 +39,13 @@ def health() -> dict[str, str]:
 def snapshot(x_api_key: Optional[str] = Header(default=None, alias="X-API-Key")) -> dict:
     _check_key(x_api_key)
     return build_mobile_snapshot()
+
+
+@app.get("/v1/pods")
+def diagnostic_pods(x_api_key: Optional[str] = Header(default=None, alias="X-API-Key")):
+    """Read-only diagnostic pod board. Same API key as /v1/snapshot. Not payroll-gated."""
+    _check_key(x_api_key)
+    status, payload = diagnostic_pods_http_payload()
+    if status != 200:
+        return JSONResponse(status_code=status, content=payload)
+    return payload

@@ -62,8 +62,26 @@ def get_recallpulse_client() -> SupabaseRestClient | None:
 
 
 def get_fixed_ops_client() -> SupabaseRestClient | None:
-    """Payroll tables live in Fixed Ops Hub Supabase, not RO Guard."""
+    """Payroll tables live in Fixed Ops Hub Supabase, not RO Guard.
+
+    Diagnostic pods must not use this client. It falls back to RO Guard when
+    Fixed Ops settings are missing. Use get_fixed_ops_pods_client() instead.
+    """
     return _rest_client(FIXED_OPS_SUPABASE_URL, FIXED_OPS_SUPABASE_KEY) or get_client()
+
+
+def get_fixed_ops_pods_client() -> SupabaseRestClient:
+    """Fixed Ops Hub client for diagnostic pods. No RO Guard fallback.
+
+    Requires FIXED_OPS_SUPABASE_URL and FIXED_OPS_SUPABASE_SERVICE_KEY.
+    Raises FixedOpsPodsNotConfigured when either is missing or the URL is
+    not the Fixed Ops Hub project.
+    """
+    from jarvis.diagnostic_pods_snapshot import (
+        get_fixed_ops_pods_client as _pods_client,
+    )
+
+    return _pods_client()
 
 
 def get_tool_room_client() -> SupabaseRestClient | None:
