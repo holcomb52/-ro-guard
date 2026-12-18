@@ -5,6 +5,11 @@ Pods, people, and assignments live in the Fixed Ops Hub Supabase project
 requires FIXED_OPS_SUPABASE_URL and FIXED_OPS_SUPABASE_SERVICE_KEY. It does
 not read FIXED_OPS_SUPABASE_KEY and it does not fall back to the RO Guard
 project the way get_fixed_ops_client() does.
+
+Each pod includes status. Each person includes assigned_pods with the pod's
+id, name, number, serial, notes, status, and the people on that pod. Writes
+live in jarvis.diagnostic_pods_write and use this same client. This module
+only reads and shapes rows.
 """
 
 from __future__ import annotations
@@ -23,6 +28,7 @@ _COUNT_KEYS = ("pods", "technicians", "advisors", "assigned", "unassigned")
 _PAGE_SIZE = 1000
 _MAX_ROWS = 5000
 _ADVISOR_ROLES = {"advisor", "serviceadvisor"}
+POD_STATUSES = ("in_service", "spare", "repair", "retired")
 
 
 class FixedOpsPodsNotConfigured(Exception):
@@ -116,6 +122,21 @@ def _role(value: object) -> str:
     return "technician"
 
 
+def _status(value: object) -> str:
+    status = str(value or "").strip()
+    if status in POD_STATUSES:
+        return status
+    return "in_service"
+
+
+def _pod_sort_tuple(pod: dict) -> tuple:
+    return (
+        _natural_key(str(pod.get("name") or pod.get("number") or "")),
+        _natural_key(str(pod.get("number") or "")),
+        str(pod.get("id") or "").casefold(),
+    )
+
+
 def _pod_fields(row: dict) -> dict[str, str] | None:
     pod_id = _clean(row.get("id"))
     if not pod_id:
@@ -133,6 +154,7 @@ def _pod_fields(row: dict) -> dict[str, str] | None:
         "number": number,
         "serial": _clean(serial_value),
         "notes": str(row.get("notes") or "").strip(),
+        "status": _status(row.get("status")),
     }
 
 
@@ -202,27 +224,30 @@ def shape_diagnostic_pods(
                 "number": pod["number"],
                 "serial": pod["serial"],
                 "notes": pod["notes"],
+                "status": pod["status"],
                 "technicians": _people_on_pod(assigned_ids, "technician"),
                 "advisors": _people_on_pod(assigned_ids, "advisor"),
-                "_sort": (_natural_key(pod["name"] or pod["number"]), _natural_key(pod["number"]), pod["id"].casefold()),
+                "_sort": _pod_sort_tuple(pod),
             }
         )
     pod_rows.sort(key=lambda pod: pod["_sort"])
     for pod in pod_rows:
         pod.pop("_sort", None)
+    shaped_by_id = {pod["id"]: pod for pod in pod_rows}
 
     def _roster(role: str) -> list[dict[str, Any]]:
         roster: list[dict[str, Any]] = []
         for person in people_by_id.values():
             if person["role"] != role:
                 continue
-            pod_names = [pods_by_id[pod_id]["name"] for pod_id in person_pods[person["id"]]]
-            pod_names.sort(key=_natural_key)
+            assigned = [shaped_by_id[pod_id] for pod_id in person_pods[person["id"]]]
+            assigned.sort(key=_pod_sort_tuple)
             roster.append(
                 {
                     "id": person["id"],
                     "name": person["name"],
-                    "pods": pod_names,
+                    "pods": [pod["name"] for pod in assigned],
+                    "assigned_pods": assigned,
                     "_sort": person["_sort"],
                 }
             )

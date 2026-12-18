@@ -119,22 +119,24 @@ def _curl_mutate(
     headers: dict[str, str],
     payload: Any,
 ) -> list[dict]:
-    """POST / PATCH / PUT via curl (same proxy-safe path as reads).
+    """POST / PATCH / PUT / DELETE via curl (same proxy-safe path as reads).
 
     Body is written to a temp file and passed with ``-d @file`` so large
     jsonb payloads (e.g. Specialty Tool Room inventory) do not hit
-    ``[Errno 7] Argument list too long``.
+    ``[Errno 7] Argument list too long``. DELETE sends no body.
     """
     response_path = Path("/tmp/jarvis-supabase-mutate-body.json")
-    with tempfile.NamedTemporaryFile(
-        mode="w",
-        encoding="utf-8",
-        suffix=".json",
-        prefix="jarvis-supabase-payload-",
-        delete=False,
-    ) as handle:
-        json.dump(payload, handle, default=str)
-        payload_path = Path(handle.name)
+    payload_path: Path | None = None
+    if payload is not None:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            suffix=".json",
+            prefix="jarvis-supabase-payload-",
+            delete=False,
+        ) as handle:
+            json.dump(payload, handle, default=str)
+            payload_path = Path(handle.name)
 
     cmd = [
         "/usr/bin/curl",
@@ -153,14 +155,17 @@ def _curl_mutate(
     for key, value in headers.items():
         cmd.extend(["-H", f"{key}: {value}"])
     # @file keeps ARG_MAX safe for ~1MB+ inventory documents
-    cmd.extend(["--data-binary", f"@{payload_path}", url])
+    if payload_path is not None:
+        cmd.extend(["--data-binary", f"@{payload_path}"])
+    cmd.append(url)
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
     finally:
-        try:
-            payload_path.unlink(missing_ok=True)
-        except OSError:
-            pass
+        if payload_path is not None:
+            try:
+                payload_path.unlink(missing_ok=True)
+            except OSError:
+                pass
     if proc.returncode != 0:
         err = (proc.stderr or proc.stdout or "").strip()
         raise RuntimeError(err or f"curl exit {proc.returncode}")
@@ -282,6 +287,9 @@ class TableQuery:
     def update(self, row: dict[str, Any]) -> "TableMutation":
         return TableMutation(self.client, self.table, "PATCH", row, list(self.filters))
 
+    def delete(self) -> "TableMutation":
+        return TableMutation(self.client, self.table, "DELETE", None, list(self.filters))
+
     def upsert(self, row: dict[str, Any], *, on_conflict: str = "store_key") -> "TableMutation":
         return TableMutation(
             self.client,
@@ -298,7 +306,7 @@ class TableMutation:
     client: SupabaseRestClient
     table: str
     method: str
-    row: dict[str, Any]
+    row: dict[str, Any] | None
     filters: list[tuple[str, str, Any]] = field(default_factory=list)
     prefer: str = "return=representation"
     on_conflict: str | None = None
@@ -308,6 +316,8 @@ class TableMutation:
         return self
 
     def execute(self) -> SimpleNamespace:
+        if self.method in {"PATCH", "DELETE"} and not self.filters:
+            raise RuntimeError(f"Refusing to {self.method} {self.table} without filters")
         params: list[tuple[str, str]] = []
         for column, op, value in self.filters:
             params.append((column, f"{op}.{value}"))
@@ -321,8 +331,13 @@ class TableMutation:
             "apikey": self.client.api_key,
             "Authorization": f"Bearer {self.client.api_key}",
             "Accept": "application/json",
-            "Content-Type": "application/json",
             "Prefer": self.prefer,
         }
-        rows = _curl_mutate(self.method, url, headers, self.row)
+        payload: Any
+        if self.method == "DELETE":
+            payload = None
+        else:
+            headers["Content-Type"] = "application/json"
+            payload = self.row
+        rows = _curl_mutate(self.method, url, headers, payload)
         return SimpleNamespace(data=rows, count=len(rows))

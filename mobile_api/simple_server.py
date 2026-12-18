@@ -10,6 +10,10 @@ from urllib.parse import parse_qs, urlparse
 
 from mobile_api.snapshot_builder import build_mobile_snapshot
 from jarvis.diagnostic_pods_snapshot import diagnostic_pods_http_payload
+from jarvis.diagnostic_pods_write import (
+    match_diagnostic_pods_write,
+    perform_diagnostic_pods_write,
+)
 from jarvis.payroll_snapshot import build_payroll_mobile_snapshot
 from jarvis.tool_room_snapshot import (
     build_tool_room_mobile_snapshot,
@@ -21,6 +25,7 @@ from jarvis.tool_room_snapshot import (
 API_KEY = os.getenv("MOBILE_API_KEY", "").strip()
 PAYROLL_VIEWER_KEY = os.getenv("MOBILE_PAYROLL_VIEWER_KEY", "").strip()
 PORT = int(os.getenv("PORT") or os.getenv("MOBILE_API_PORT") or "8780")
+_ALLOW_METHODS = "GET, POST, PUT, OPTIONS"
 
 
 class MobileAPIHandler(BaseHTTPRequestHandler):
@@ -36,7 +41,7 @@ class MobileAPIHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Headers", "Content-Type, X-API-Key, X-Payroll-Key")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Methods", _ALLOW_METHODS)
         self.end_headers()
         self.wfile.write(body)
 
@@ -50,6 +55,47 @@ class MobileAPIHandler(BaseHTTPRequestHandler):
         except (json.JSONDecodeError, UnicodeDecodeError):
             return {}
         return data if isinstance(data, dict) else {}
+
+    def _read_json_object(self) -> tuple[dict[str, Any] | None, dict[str, str] | None]:
+        """Return (object, None) or (None, error body). Invalid JSON is not an empty object."""
+        length = int(self.headers.get("Content-Length") or 0)
+        if length <= 0:
+            return {}, None
+        raw = self.rfile.read(length)
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            return None, {
+                "error": "invalid_json",
+                "detail": "Request body must be a JSON object.",
+            }
+        if not isinstance(data, dict):
+            return None, {
+                "error": "invalid_json",
+                "detail": "Request body must be a JSON object.",
+            }
+        return data, None
+
+    def _handle_pod_write(self, method: str, path: str) -> bool:
+        if match_diagnostic_pods_write(method, path) is None:
+            return False
+        if self._check_key() == "denied":
+            return True
+        body, error = self._read_json_object()
+        if error is not None:
+            self._send_json(400, error)
+            return True
+        try:
+            result = perform_diagnostic_pods_write(method, path, body or {})
+        except Exception as exc:
+            self._send_json(500, {"detail": str(exc)})
+            return True
+        if result is None:
+            self._send_json(404, {"detail": "Not found"})
+            return True
+        status, payload = result
+        self._send_json(status, payload)
+        return True
 
     def _check_key(self) -> Optional[str]:
         if not API_KEY:
@@ -148,6 +194,8 @@ class MobileAPIHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         path = urlparse(self.path).path
+        if self._handle_pod_write("POST", path):
+            return
         if path == "/v1/tool-room/checkout":
             if self._check_key() == "denied":
                 return
@@ -179,6 +227,12 @@ class MobileAPIHandler(BaseHTTPRequestHandler):
             return
         self._send_json(404, {"detail": "Not found"})
 
+    def do_PUT(self) -> None:
+        path = urlparse(self.path).path
+        if self._handle_pod_write("PUT", path):
+            return
+        self._send_json(404, {"detail": "Not found"})
+
 
 def main() -> None:
     host = "0.0.0.0"
@@ -187,6 +241,9 @@ def main() -> None:
     print(f"  health:    /health")
     print(f"  snapshot:  /v1/snapshot")
     print(f"  pods:      /v1/pods")
+    print(f"  pod writes: POST /v1/pods, POST /v1/pods/people,")
+    print(f"             PUT /v1/pods/{{id}}/assignments,")
+    print(f"             PUT /v1/pods/people/{{id}}/assignments")
     print(f"  tool-room: /v1/tool-room")
     if not API_KEY:
         print("Warning: MOBILE_API_KEY not set — API is open on this network.")

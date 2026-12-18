@@ -13,7 +13,13 @@ Host the mobile API on Railway so your phone gets RO Guard / POPPS / Recall data
 
 - `GET /health` — liveness
 - `GET /v1/snapshot` — full metrics JSON (requires `X-API-Key` header). When diagnostic pods are configured, the JSON also includes `pods.counts` only. If that read fails or the pods env vars are unset, `pods` is omitted and the rest of the snapshot still returns.
-- `GET /v1/pods` — read-only diagnostic pod board (requires `X-API-Key`, same as snapshot; not payroll-gated). Reads Fixed Ops Hub tables `diagnostic_pods`, `diagnostic_pod_techs`, and `diagnostic_pod_assignments`. Never writes.
+- `GET /v1/pods` — diagnostic pod board (requires `X-API-Key`, same as snapshot; not payroll-gated). Reads Fixed Ops Hub tables `diagnostic_pods`, `diagnostic_pod_techs`, and `diagnostic_pod_assignments`. Each pod includes `status`. Each technician and advisor includes `pods` (names) and `assigned_pods` (id, name, number, serial, notes, status, and the people on that pod).
+- `POST /v1/pods` — add a pod. Optional serial, notes, status, and initial assignees.
+- `POST /v1/pods/people` — add a technician or service advisor (`role` is `technician` or `advisor`).
+- `PUT /v1/pods/{id}/assignments` — replace who is assigned to one pod. Send both `technician_ids` and `advisor_ids`, or `person_ids`. Empty lists mark the pod unassigned.
+- `PUT /v1/pods/people/{id}/assignments` — replace which pods one person is on (`pod_ids`). Other people on those pods stay.
+
+Writes use the same API key and the same three tables. They do not change schema. Duplicate names and serials return HTTP 409 with `error` and `detail`. Invalid input returns HTTP 400. A missing pod or person returns HTTP 404.
 
 Data comes from **Supabase** (same as JARVIS). POPPS uses the **RO Guard POPPS archive** in Supabase — upload reports in RO Guard → POPPS Report. Local Downloads PDFs are skipped (`JARVIS_SKIP_DOWNLOADS_POPPS=1`).
 
@@ -32,7 +38,7 @@ Set in Railway → Service → Variables (deploy script copies from `jarvis/.env
 | `FIXED_OPS_SUPABASE_URL` | Required for `/v1/pods` |
 | `FIXED_OPS_SUPABASE_SERVICE_KEY` | Required for `/v1/pods` |
 
-`/v1/pods` uses only `FIXED_OPS_SUPABASE_URL` and `FIXED_OPS_SUPABASE_SERVICE_KEY`. The URL must be the Fixed Ops Hub project (`qpgvqntjmuyfundbojbu`). The key must be that project's service_role secret. Pods do not read `FIXED_OPS_SUPABASE_KEY` and do not fall back to the RO Guard `SUPABASE_URL` / `SUPABASE_KEY`. If either pods variable is missing, `GET /v1/pods` returns HTTP 503 `{"error": "fixed_ops_not_configured"}`.
+`/v1/pods` reads and writes use only `FIXED_OPS_SUPABASE_URL` and `FIXED_OPS_SUPABASE_SERVICE_KEY`. The URL must be the Fixed Ops Hub project (`qpgvqntjmuyfundbojbu`). The key must be that project's service_role secret. Pods do not read `FIXED_OPS_SUPABASE_KEY` and do not fall back to the RO Guard `SUPABASE_URL` / `SUPABASE_KEY`. If either pods variable is missing, pod routes return HTTP 503 `{"error": "fixed_ops_not_configured"}`.
 
 ## Manual deploy
 
