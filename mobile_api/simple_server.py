@@ -6,10 +6,10 @@ import json
 import os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Optional
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 from mobile_api.snapshot_builder import build_mobile_snapshot
-from jarvis.diagnostic_pods_snapshot import diagnostic_pods_http_payload
+from jarvis.diagnostic_pods_snapshot import diagnostic_pods_http_payload, lookup_diagnostic_pod_http
 from jarvis.diagnostic_pods_write import (
     match_diagnostic_pods_write,
     perform_diagnostic_pods_write,
@@ -153,6 +153,16 @@ class MobileAPIHandler(BaseHTTPRequestHandler):
             except Exception as exc:
                 self._send_json(500, {"detail": str(exc)})
             return
+        lookup_serial = _diagnostic_pod_lookup_serial(self.path)
+        if lookup_serial is not None:
+            if self._check_key() == "denied":
+                return
+            try:
+                status, payload = lookup_diagnostic_pod_http(lookup_serial)
+                self._send_json(status, payload)
+            except Exception as exc:
+                self._send_json(500, {"detail": str(exc)})
+            return
         if path == "/v1/payroll":
             if self._check_key() == "denied":
                 return
@@ -234,6 +244,17 @@ class MobileAPIHandler(BaseHTTPRequestHandler):
         self._send_json(404, {"detail": "Not found"})
 
 
+def _diagnostic_pod_lookup_serial(path: str) -> str | None:
+    """Serial for GET /v1/pods/lookup, or None when this request is not that route."""
+    parsed = urlparse(path)
+    parts = [unquote(part) for part in parsed.path.strip("/").split("/") if part]
+    if parts == ["v1", "pods", "lookup"]:
+        return (parse_qs(parsed.query).get("serial") or [""])[0]
+    if len(parts) == 4 and parts[0] == "v1" and parts[1] == "pods" and parts[2] == "lookup":
+        return parts[3]
+    return None
+
+
 def main() -> None:
     host = "0.0.0.0"
     server = ThreadingHTTPServer((host, PORT), MobileAPIHandler)
@@ -241,6 +262,7 @@ def main() -> None:
     print(f"  health:    /health")
     print(f"  snapshot:  /v1/snapshot")
     print(f"  pods:      /v1/pods")
+    print(f"  pod lookup: GET /v1/pods/lookup?serial=")
     print(f"  pod writes: POST /v1/pods, POST /v1/pods/people,")
     print(f"             PUT /v1/pods/{{id}}/assignments,")
     print(f"             PUT /v1/pods/people/{{id}}/assignments")

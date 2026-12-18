@@ -31,6 +31,8 @@ from jarvis.diagnostic_pods_snapshot import (  # noqa: E402
     diagnostic_pods_counts_summary,
     diagnostic_pods_http_payload,
     get_fixed_ops_pods_client,
+    lookup_diagnostic_pod_http,
+    serial_match_key,
     shape_diagnostic_pods,
 )
 from jarvis.diagnostic_pods_write import (  # noqa: E402
@@ -323,6 +325,13 @@ class ClientTests(_Env):
         self.assertEqual(status, 503)
         self.assertEqual(body["error"], "fixed_ops_not_configured")
         self.assertIn("FIXED_OPS_SUPABASE_SERVICE_KEY", body["detail"])
+
+    def test_lookup_503_when_unconfigured(self) -> None:
+        os.environ["SUPABASE_KEY"] = "ro-guard-key"
+        status, body = lookup_diagnostic_pod_http("MDP-536356")
+        self.assertEqual(status, 503)
+        self.assertEqual(body["error"], "fixed_ops_not_configured")
+        self.assertNotIn("ro-guard-key", repr(body))
 
     def test_write_503_when_unconfigured_does_not_use_ro_guard(self) -> None:
         os.environ["SUPABASE_URL"] = "https://roguardproj.supabase.co"
@@ -881,6 +890,153 @@ class WriteTests(unittest.TestCase):
         self.assertEqual(body["detail"], "Send pod_ids.")
         self.assertEqual(self.client.calls, [])
 
+    def test_mdp_serial_is_stored_like_existing_rows(self) -> None:
+        status, body = self._perform(
+            "POST",
+            "/v1/pods",
+            {"name": "Label pod", "serial": "  mdp - 536356 "},
+        )
+        self.assertEqual(status, 201)
+        stored = _ops(self.client, "insert", "diagnostic_pods")[0]["payload"]["serial_number"]
+        self.assertEqual(stored, "MDP536356")
+        self.assertEqual(body["pod"]["serial"], "MDP536356")
+
+        self.client = _MutableClient(
+            {
+                "diagnostic_pods": [
+                    {
+                        "id": "marvin",
+                        "name": "Marvin",
+                        "serial_number": "MDP536374",
+                        "notes": "",
+                        "status": "in_service",
+                    }
+                ],
+                "diagnostic_pod_techs": [],
+                "diagnostic_pod_assignments": [],
+            }
+        )
+        status, body = self._perform("POST", "/v1/pods", {"name": "Other", "serial": "MDP-536374"})
+        self.assertEqual(status, 409)
+        self.assertEqual(body["error"], "duplicate_serial")
+        self.assertEqual(body["detail"], "Serial MDP536374 is already on Marvin.")
+        self.assertEqual(_ops(self.client, "insert"), [])
+
+
+def _lookup_store() -> dict:
+    return {
+        "diagnostic_pods": [
+            {
+                "id": "marvin",
+                "name": "Marvin",
+                "serial_number": "MDP536374",
+                "notes": "bay 3",
+                "status": "in_service",
+            },
+            {
+                "id": "dale-pod",
+                "name": "Dale",
+                "serial_number": "MDP00075",
+                "notes": "",
+                "status": "spare",
+            },
+            {
+                "id": "hyphen",
+                "name": "Hyphen copy",
+                "serial_number": "MDP-111",
+                "notes": "",
+                "status": "in_service",
+            },
+            {
+                "id": "plain",
+                "name": "Plain copy",
+                "serial_number": "MDP111",
+                "notes": "",
+                "status": "in_service",
+            },
+            {
+                "id": "witech",
+                "name": "WiTech 1",
+                "serial_number": "SN-2",
+                "notes": "front",
+                "status": "in_service",
+            },
+        ],
+        "diagnostic_pod_techs": [
+            {"id": "ann", "name": "Ann Abe", "role": "technician"},
+            {"id": "zoe", "name": "Zoe Adams", "role": "technician"},
+            {"id": "dale", "name": "Dale Potts", "role": "advisor"},
+        ],
+        "diagnostic_pod_assignments": [
+            {"pod_id": "marvin", "tech_id": "zoe", "position": 0},
+            {"pod_id": "marvin", "tech_id": "ann", "position": 1},
+            {"pod_id": "marvin", "tech_id": "dale", "position": 2},
+        ],
+    }
+
+
+class SerialLookupTests(unittest.TestCase):
+    def test_match_key_ignores_case_spaces_and_hyphen(self) -> None:
+        self.assertEqual(serial_match_key("MDP-536356"), "MDP536356")
+        self.assertEqual(serial_match_key("mdp536356"), "MDP536356")
+        self.assertEqual(serial_match_key("  MDP - 536356 "), "MDP536356")
+        self.assertEqual(serial_match_key("MDP00075"), serial_match_key("mdp-00075"))
+        self.assertNotEqual(serial_match_key("MDP00075"), serial_match_key("MDP-75"))
+        self.assertEqual(serial_match_key("  SN-2 "), "sn-2")
+        self.assertNotEqual(serial_match_key("SN 2"), serial_match_key("SN2"))
+
+    def test_lookup_returns_pod_and_assigned_people(self) -> None:
+        client = _MutableClient(_lookup_store())
+        queries = ("MDP-536374", "mdp536374", "MDP 536374", "  mdp - 536374 ")
+        for query in queries:
+            client.calls.clear()
+            status, body = lookup_diagnostic_pod_http(query, client)
+            self.assertEqual(status, 200, query)
+            self.assertEqual(body["serial"], "MDP536374")
+            self.assertEqual(body["pod"]["id"], "marvin")
+            self.assertEqual(body["pod"]["name"], "Marvin")
+            self.assertEqual(body["pod"]["number"], "Marvin")
+            self.assertEqual(body["pod"]["serial"], "MDP536374")
+            self.assertEqual(body["pod"]["notes"], "bay 3")
+            self.assertEqual(body["pod"]["status"], "in_service")
+            self.assertEqual([person["name"] for person in body["pod"]["technicians"]], ["Ann Abe", "Zoe Adams"])
+            self.assertEqual([person["name"] for person in body["pod"]["advisors"]], ["Dale Potts"])
+            self.assertEqual(body["pods"], [body["pod"]])
+            self.assertEqual(_ops(client, "insert") + _ops(client, "update") + _ops(client, "delete"), [])
+
+    def test_lookup_keeps_leading_zeros_and_other_serials(self) -> None:
+        client = _MutableClient(_lookup_store())
+        status, body = lookup_diagnostic_pod_http("MDP-00075", client)
+        self.assertEqual(status, 200)
+        self.assertEqual(body["pod"]["id"], "dale-pod")
+        self.assertEqual(body["pod"]["serial"], "MDP00075")
+        self.assertEqual(body["pod"]["status"], "spare")
+
+        status, body = lookup_diagnostic_pod_http("MDP-75", client)
+        self.assertEqual(status, 404)
+        self.assertEqual(body["serial"], "MDP75")
+        self.assertEqual(body["detail"], "No pod with serial MDP75.")
+
+        status, body = lookup_diagnostic_pod_http("  sn-2 ", client)
+        self.assertEqual(status, 200)
+        self.assertEqual(body["pod"]["id"], "witech")
+        self.assertEqual(body["pod"]["notes"], "front")
+        self.assertEqual(body["serial"], "sn-2")
+
+    def test_lookup_returns_every_pod_when_hyphen_and_plain_both_exist(self) -> None:
+        client = _MutableClient(_lookup_store())
+        status, body = lookup_diagnostic_pod_http("mdp-111", client)
+        self.assertEqual(status, 200)
+        self.assertIsNone(body["pod"])
+        self.assertEqual([pod["id"] for pod in body["pods"]], ["hyphen", "plain"])
+
+    def test_lookup_rejects_a_blank_serial_without_reading(self) -> None:
+        client = _MutableClient(_lookup_store())
+        status, body = lookup_diagnostic_pod_http("   ", client)
+        self.assertEqual(status, 400)
+        self.assertEqual(body["detail"], "Enter a serial.")
+        self.assertEqual(client.calls, [])
+
 
 class HttpRouteTests(unittest.TestCase):
     @classmethod
@@ -919,6 +1075,12 @@ class HttpRouteTests(unittest.TestCase):
         )
         cls.snapshot_mock = cls.snapshot_patch.start()
         cls.addClassCleanup(cls.snapshot_patch.stop)
+        cls.lookup_patch = mock.patch(
+            "mobile_api.simple_server.lookup_diagnostic_pod_http",
+            return_value=(200, {"serial": "MDP536356", "pod": {"id": "x"}, "pods": [{"id": "x"}]}),
+        )
+        cls.lookup_mock = cls.lookup_patch.start()
+        cls.addClassCleanup(cls.lookup_patch.stop)
         cls.server = ThreadingHTTPServer(("127.0.0.1", 0), QuietHandler)
         cls.port = cls.server.server_address[1]
         cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
@@ -942,6 +1104,7 @@ class HttpRouteTests(unittest.TestCase):
         HttpRouteTests.response = (201, {"saved": True})
         self.pods_mock.return_value = (200, {"marker": "pods"})
         self.snapshot_mock.reset_mock()
+        self.lookup_mock.reset_mock()
 
     def _request(
         self,
@@ -1049,6 +1212,26 @@ class HttpRouteTests(unittest.TestCase):
         self.assertEqual(status, 404)
         self.assertEqual(body["detail"], "Not found")
         self.assertEqual(self.calls, [])
+
+    def test_serial_lookup_route(self) -> None:
+        status, _body, _allow = self._request("GET", "/v1/pods/lookup?serial=MDP-536356", key=None)
+        self.assertEqual(status, 401)
+        self.lookup_mock.assert_not_called()
+
+        status, body, _allow = self._request("GET", "/v1/pods/lookup?serial=MDP-536356")
+        self.assertEqual(status, 200)
+        self.assertEqual(body["serial"], "MDP536356")
+        self.lookup_mock.assert_called_with("MDP-536356")
+
+        self.lookup_mock.reset_mock()
+        status, _body, _allow = self._request("GET", "/v1/pods/lookup/MDP-536356")
+        self.assertEqual(status, 200)
+        self.lookup_mock.assert_called_with("MDP-536356")
+
+        self.lookup_mock.reset_mock()
+        status, _body, _allow = self._request("GET", "/v1/pods/lookup/mdp%20536356")
+        self.assertEqual(status, 200)
+        self.lookup_mock.assert_called_with("mdp 536356")
 
 
 if __name__ == "__main__":

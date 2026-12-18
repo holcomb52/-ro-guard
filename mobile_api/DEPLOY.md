@@ -14,6 +14,7 @@ Host the mobile API on Railway so your phone gets RO Guard / POPPS / Recall data
 - `GET /health` — liveness
 - `GET /v1/snapshot` — full metrics JSON (requires `X-API-Key` header). When diagnostic pods are configured, the JSON also includes `pods.counts` only. If that read fails or the pods env vars are unset, `pods` is omitted and the rest of the snapshot still returns.
 - `GET /v1/pods` — diagnostic pod board (requires `X-API-Key`, same as snapshot; not payroll-gated). Reads Fixed Ops Hub tables `diagnostic_pods`, `diagnostic_pod_techs`, and `diagnostic_pod_assignments`. Each pod includes `status`. Each technician and advisor includes `pods` (names) and `assigned_pods` (id, name, number, serial, notes, status, and the people on that pod).
+- `GET /v1/pods/lookup?serial=` — find one pod by the MDP number printed on the label (also `GET /v1/pods/lookup/{serial}`). Matches regardless of case, spaces, or a hyphen after `MDP`. Returns the pod, including its technicians and service advisors. Does not store photos. The phone reads the label and sends the text.
 - `POST /v1/pods` — add a pod. Optional serial, notes, status, and initial assignees.
 - `POST /v1/pods/people` — add a technician or service advisor (`role` is `technician` or `advisor`).
 - `PUT /v1/pods/{id}/assignments` — replace who is assigned to one pod. Send both `technician_ids` and `advisor_ids`, or `person_ids`. Empty lists mark the pod unassigned.

@@ -23,7 +23,9 @@ from jarvis.diagnostic_pods_snapshot import (
     _pod_fields,
     _select_all,
     build_diagnostic_pods_snapshot,
+    canonical_pod_serial,
     get_fixed_ops_pods_client,
+    serial_match_key,
 )
 
 PODS_TABLE = "diagnostic_pods"
@@ -116,7 +118,7 @@ def _clean_serial(value: object) -> str:
             f"Serial / device ID must be {_NAME_LIMIT} characters or fewer.",
             400,
         )
-    return serial
+    return canonical_pod_serial(serial)
 
 
 def _clean_notes(value: object) -> str:
@@ -320,11 +322,11 @@ def _assert_unique_pod_name(records: list[dict[str, str]], name: str) -> None:
 def _assert_unique_serial(records: list[dict[str, str]], serial: str, exclude_id: str = "") -> None:
     if not serial:
         return
-    key = serial.casefold()
+    key = serial_match_key(serial)
     for pod in records:
         if pod["id"] == exclude_id:
             continue
-        if pod["serial"] and pod["serial"].casefold() == key:
+        if pod["serial"] and serial_match_key(pod["serial"]) == key:
             raise DiagnosticPodWriteError(
                 "duplicate_serial",
                 f"Serial {serial} is already on {pod['name']}.",

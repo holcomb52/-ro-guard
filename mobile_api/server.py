@@ -10,7 +10,7 @@ from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
-from jarvis.diagnostic_pods_snapshot import diagnostic_pods_http_payload
+from jarvis.diagnostic_pods_snapshot import diagnostic_pods_http_payload, lookup_diagnostic_pod_http
 from jarvis.diagnostic_pods_write import perform_diagnostic_pods_write
 from mobile_api.snapshot_builder import build_mobile_snapshot
 
@@ -43,6 +43,28 @@ def health() -> dict[str, str]:
 def snapshot(x_api_key: Optional[str] = Header(default=None, alias="X-API-Key")) -> dict:
     _check_key(x_api_key)
     return build_mobile_snapshot()
+
+
+@app.get("/v1/pods/lookup")
+def lookup_diagnostic_pod_query(
+    serial: str = "",
+    x_api_key: Optional[str] = Header(default=None, alias="X-API-Key"),
+) -> JSONResponse:
+    """Find a pod by MDP / serial number. Same API key as GET /v1/pods."""
+    _check_key(x_api_key)
+    status, payload = lookup_diagnostic_pod_http(serial)
+    return JSONResponse(status_code=status, content=payload)
+
+
+@app.get("/v1/pods/lookup/{serial}")
+def lookup_diagnostic_pod_path(
+    serial: str,
+    x_api_key: Optional[str] = Header(default=None, alias="X-API-Key"),
+) -> JSONResponse:
+    """Find a pod by MDP / serial number. Same API key as GET /v1/pods."""
+    _check_key(x_api_key)
+    status, payload = lookup_diagnostic_pod_http(serial)
+    return JSONResponse(status_code=status, content=payload)
 
 
 @app.get("/v1/pods")
