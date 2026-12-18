@@ -5,6 +5,11 @@ Pods, people, and assignments live in the Fixed Ops Hub Supabase project
 requires FIXED_OPS_SUPABASE_URL and FIXED_OPS_SUPABASE_SERVICE_KEY. It does
 not read FIXED_OPS_SUPABASE_KEY and it does not fall back to the RO Guard
 project the way get_fixed_ops_client() does.
+
+Each pod includes status. Each person includes assigned_pods with the pod's
+id, name, number, serial, notes, status, and the people on that pod. Writes
+live in jarvis.diagnostic_pods_write and use this same client. This module
+only reads and shapes rows.
 """
 
 from __future__ import annotations
@@ -23,6 +28,10 @@ _COUNT_KEYS = ("pods", "technicians", "advisors", "assigned", "unassigned")
 _PAGE_SIZE = 1000
 _MAX_ROWS = 5000
 _ADVISOR_ROLES = {"advisor", "serviceadvisor"}
+POD_STATUSES = ("in_service", "spare", "repair", "retired")
+# Shop pods store the Bright Star MDP id as MDP plus digits, with no hyphen
+# (MDP536374, MDP00075). The label prints a hyphen (MDP-536356).
+_MDP_SERIAL = re.compile(r"^MDP-?(\d+)$")
 
 
 class FixedOpsPodsNotConfigured(Exception):
@@ -63,6 +72,31 @@ def get_fixed_ops_pods_client() -> SupabaseRestClient:
 
 def _clean(value: object) -> str:
     return " ".join(str(value or "").split())
+
+
+def serial_match_key(value: object) -> str:
+    """Compare key for a pod serial.
+
+    MDP numbers match regardless of case, spaces, or a single hyphen after MDP.
+    Leading zeros stay put, so MDP00075 does not match MDP75. Other serials
+    match with case and surrounding space ignored, and internal spaces kept.
+    """
+    collapsed = " ".join(str(value or "").split())
+    compact = collapsed.replace(" ", "").upper()
+    match = _MDP_SERIAL.fullmatch(compact)
+    if match:
+        return "MDP" + match.group(1)
+    return collapsed.casefold()
+
+
+def canonical_pod_serial(value: str) -> str:
+    """Form to store or show. MDP numbers match the rows already in diagnostic_pods."""
+    collapsed = " ".join(str(value or "").split())
+    compact = collapsed.replace(" ", "").upper()
+    match = _MDP_SERIAL.fullmatch(compact)
+    if match:
+        return "MDP" + match.group(1)
+    return collapsed
 
 
 def _split_person_name(name: str) -> tuple[str, str]:
@@ -116,6 +150,21 @@ def _role(value: object) -> str:
     return "technician"
 
 
+def _status(value: object) -> str:
+    status = str(value or "").strip()
+    if status in POD_STATUSES:
+        return status
+    return "in_service"
+
+
+def _pod_sort_tuple(pod: dict) -> tuple:
+    return (
+        _natural_key(str(pod.get("name") or pod.get("number") or "")),
+        _natural_key(str(pod.get("number") or "")),
+        str(pod.get("id") or "").casefold(),
+    )
+
+
 def _pod_fields(row: dict) -> dict[str, str] | None:
     pod_id = _clean(row.get("id"))
     if not pod_id:
@@ -133,6 +182,7 @@ def _pod_fields(row: dict) -> dict[str, str] | None:
         "number": number,
         "serial": _clean(serial_value),
         "notes": str(row.get("notes") or "").strip(),
+        "status": _status(row.get("status")),
     }
 
 
@@ -202,27 +252,30 @@ def shape_diagnostic_pods(
                 "number": pod["number"],
                 "serial": pod["serial"],
                 "notes": pod["notes"],
+                "status": pod["status"],
                 "technicians": _people_on_pod(assigned_ids, "technician"),
                 "advisors": _people_on_pod(assigned_ids, "advisor"),
-                "_sort": (_natural_key(pod["name"] or pod["number"]), _natural_key(pod["number"]), pod["id"].casefold()),
+                "_sort": _pod_sort_tuple(pod),
             }
         )
     pod_rows.sort(key=lambda pod: pod["_sort"])
     for pod in pod_rows:
         pod.pop("_sort", None)
+    shaped_by_id = {pod["id"]: pod for pod in pod_rows}
 
     def _roster(role: str) -> list[dict[str, Any]]:
         roster: list[dict[str, Any]] = []
         for person in people_by_id.values():
             if person["role"] != role:
                 continue
-            pod_names = [pods_by_id[pod_id]["name"] for pod_id in person_pods[person["id"]]]
-            pod_names.sort(key=_natural_key)
+            assigned = [shaped_by_id[pod_id] for pod_id in person_pods[person["id"]]]
+            assigned.sort(key=_pod_sort_tuple)
             roster.append(
                 {
                     "id": person["id"],
                     "name": person["name"],
-                    "pods": pod_names,
+                    "pods": [pod["name"] for pod in assigned],
+                    "assigned_pods": assigned,
                     "_sort": person["_sort"],
                 }
             )
@@ -288,16 +341,54 @@ def build_diagnostic_pods_snapshot(client: SupabaseRestClient | None = None) -> 
     return shape_diagnostic_pods(pods, people, assignments)
 
 
+def _fixed_ops_unavailable(exc: FixedOpsPodsNotConfigured) -> tuple[int, dict[str, Any]]:
+    body: dict[str, Any] = {"error": "fixed_ops_not_configured"}
+    detail = str(exc).strip()
+    if detail:
+        body["detail"] = detail
+    return 503, body
+
+
 def diagnostic_pods_http_payload() -> tuple[int, dict[str, Any]]:
     """Status and JSON for GET /v1/pods. 503 when Fixed Ops Hub is not configured."""
     try:
         return 200, build_diagnostic_pods_snapshot()
     except FixedOpsPodsNotConfigured as exc:
-        body: dict[str, Any] = {"error": "fixed_ops_not_configured"}
-        detail = str(exc).strip()
-        if detail:
-            body["detail"] = detail
-        return 503, body
+        return _fixed_ops_unavailable(exc)
+
+
+def lookup_diagnostic_pod_http(
+    serial: str,
+    client: SupabaseRestClient | None = None,
+) -> tuple[int, dict[str, Any]]:
+    """GET /v1/pods/lookup. Reads only. 404 when no pod has that serial."""
+    if not isinstance(serial, str) or not serial.strip():
+        return 400, {"error": "invalid", "detail": "Enter a serial."}
+    display = canonical_pod_serial(serial)
+    if not display:
+        return 400, {"error": "invalid", "detail": "Enter a serial."}
+    try:
+        active = client if client is not None else get_fixed_ops_pods_client()
+        board = build_diagnostic_pods_snapshot(active)
+    except FixedOpsPodsNotConfigured as exc:
+        return _fixed_ops_unavailable(exc)
+    key = serial_match_key(serial)
+    matches = [
+        pod
+        for pod in board.get("pods") or []
+        if isinstance(pod, dict) and pod.get("serial") and serial_match_key(pod.get("serial")) == key
+    ]
+    if not matches:
+        return 404, {
+            "error": "not_found",
+            "detail": f"No pod with serial {display}.",
+            "serial": display,
+        }
+    return 200, {
+        "serial": display,
+        "pod": matches[0] if len(matches) == 1 else None,
+        "pods": matches,
+    }
 
 
 def _safe_error(exc: Exception) -> str:
