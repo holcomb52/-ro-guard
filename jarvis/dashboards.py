@@ -65,12 +65,14 @@ def render_ro_guard_dashboard(df: pd.DataFrame, metrics: dict, *, error: str = "
         if error:
             st.caption("Fix the connection above, click **Refresh data** in the sidebar, or restart from **JARVIS Browser**.")
         else:
-            st.info("No RO Guard review data yet. Run audits in RO Shield and sync Supabase.")
+            st.info("No RO Guard reviews this month yet. Complete audits in RO Shield and sync Supabase.")
         return
 
+    period_label = str(metrics.get("report_period_label") or "Month to date").strip()
     _panel_title("RO Guard · Warranty audits")
+    st.caption(f"Reporting scope: **{period_label}** (matches RO Guard desktop Overview)")
     c1, c2, c3, c4, c5 = st.columns(5)
-    c1.metric("Reviews", f"{metrics.get('review_count', 0):,}")
+    c1.metric("Reviews", f"{metrics.get('review_count', 0):,}", help=period_label)
     c2.metric("Avg score", f"{float(metrics.get('avg_score', 0)):.0f}")
     c3.metric("First-pass", f"{float(metrics.get('first_pass_pct_resolved', 0)):.1f}%", help="Of resolved claims")
     c4.metric("Pending OEM", f"{int(metrics.get('pending_outcome_count', 0)):,}")

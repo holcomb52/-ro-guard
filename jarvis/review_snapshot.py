@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from datetime import date
+
 import pandas as pd
 
 
@@ -84,6 +86,43 @@ def normalize_reviews_dataframe(df: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
+def month_to_date_range(today: date | None = None) -> tuple[date, date]:
+    """Calendar month-to-date — matches RO Guard Reporting default."""
+    ref = today or date.today()
+    return ref.replace(day=1), ref
+
+
+def report_period_label(start_date: date, end_date: date) -> str:
+    if start_date.month == end_date.month and start_date.year == end_date.year:
+        return f"Month to date · {start_date.strftime('%B %Y')}"
+    return f"{start_date.strftime('%b %d, %Y')} – {end_date.strftime('%b %d, %Y')}"
+
+
+def filter_reviews_by_date_range(
+    df: pd.DataFrame,
+    start_date: date,
+    end_date: date,
+) -> pd.DataFrame:
+    if df is None or df.empty:
+        return pd.DataFrame()
+    data = normalize_reviews_dataframe(df)
+    if "created_at" not in data.columns:
+        return data.iloc[0:0]
+    return data[
+        (data["created_at"].dt.date >= start_date)
+        & (data["created_at"].dt.date <= end_date)
+    ]
+
+
+def scope_reviews_month_to_date(
+    df: pd.DataFrame,
+    today: date | None = None,
+) -> tuple[pd.DataFrame, date, date, str]:
+    start_date, end_date = month_to_date_range(today)
+    scoped = filter_reviews_by_date_range(df, start_date, end_date)
+    return scoped, start_date, end_date, report_period_label(start_date, end_date)
+
+
 def compute_roi_metrics(
     df: pd.DataFrame,
     *,
@@ -125,7 +164,10 @@ def compute_roi_metrics(
     protected = float(data.get("hard_stop_value", pd.Series([0])).sum())
     total_claim = float(data.get("total_claim_value", pd.Series([0])).sum())
     avg_score = float(data.get("score", pd.Series([0])).mean())
-    days_series = pd.to_numeric(data.get("days_to_submit", 0), errors="coerce").fillna(0)
+    if "days_to_submit" in data.columns:
+        days_series = pd.to_numeric(data["days_to_submit"], errors="coerce").fillna(0)
+    else:
+        days_series = pd.Series([0.0] * len(data))
     avg_days_to_submit = float(days_series.mean()) if len(days_series) else 0.0
     hard_stops = int(data.get("hard_stop_count", pd.Series([0])).sum())
     warnings = int(data.get("warning_count", pd.Series([0])).sum())

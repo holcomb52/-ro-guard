@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 from datetime import datetime, timezone
 from typing import Any
@@ -68,6 +69,56 @@ def _sort_popps_entries(entries: list[dict], *, newest_first: bool = False) -> l
         ),
         reverse=newest_first,
     )
+
+
+def _month_value_from_period_sort(period_sort: int) -> str:
+    if period_sort < 100001:
+        return ""
+    year = period_sort // 100
+    month = period_sort % 100
+    if month < 1 or month > 12:
+        return ""
+    return f"{year:04d}-{month:02d}"
+
+
+def list_popps_month_options(library: dict | None) -> list[dict[str, str]]:
+    """Month picker options for mobile — newest first."""
+    reports = (library or {}).get("reports") if isinstance(library, dict) else {}
+    if not isinstance(reports, dict):
+        return []
+    out: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for entry in _sort_popps_entries(list(reports.values()), newest_first=True):
+        period_sort = int(entry.get("period_sort") or _popps_period_sort_key(entry) or 0)
+        value = _month_value_from_period_sort(period_sort)
+        if not value or value in seen:
+            continue
+        seen.add(value)
+        label = str(entry.get("period_label") or "").strip()
+        if not label and period_sort >= 100001:
+            label = datetime(period_sort // 100, period_sort % 100, 1).strftime("%B %Y")
+        out.append({"value": value, "label": label or value})
+    return out
+
+
+def resolve_popps_entry_for_month(library: dict | None, month: str) -> dict | None:
+    """Pick archived POPPS report for YYYY-MM (e.g. 2026-05)."""
+    text = str(month or "").strip()
+    if not text or "-" not in text:
+        return None
+    try:
+        year_s, month_s = text.split("-", 1)
+        target = int(year_s) * 100 + int(month_s)
+    except ValueError:
+        return None
+    reports = (library or {}).get("reports") if isinstance(library, dict) else {}
+    if not isinstance(reports, dict):
+        return None
+    for entry in _sort_popps_entries(list(reports.values()), newest_first=True):
+        period_sort = int(entry.get("period_sort") or _popps_period_sort_key(entry) or 0)
+        if period_sort == target:
+            return ensure_popps_entry(entry)
+    return None
 
 
 def _newest_library_fingerprint(reports: dict[str, dict]) -> str:
@@ -469,13 +520,16 @@ def resolve_trusted_popps_entry(
     """
     notes: list[str] = []
     had_bad_local = False
+    pdf_entry: dict | None = None
+    pdf_err = ""
 
-    try:
-        from jarvis.popps_pdf import try_load_downloads_popps_pdf
+    if not os.getenv("JARVIS_SKIP_DOWNLOADS_POPPS", "").strip():
+        try:
+            from jarvis.popps_pdf import try_load_downloads_popps_pdf
 
-        pdf_entry, pdf_err = try_load_downloads_popps_pdf()
-    except Exception as exc:
-        pdf_entry, pdf_err = None, str(exc)
+            pdf_entry, pdf_err = try_load_downloads_popps_pdf()
+        except Exception as exc:
+            pdf_entry, pdf_err = None, str(exc)
 
     if pdf_entry and not daze_looks_corrupt((pdf_entry.get("report") or {}).get("daze")):
         period = str(pdf_entry.get("period_label") or "").strip()

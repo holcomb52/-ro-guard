@@ -5,6 +5,7 @@ from __future__ import annotations
 import inspect
 import subprocess
 from datetime import timedelta
+from pathlib import Path
 
 import streamlit as st
 
@@ -20,6 +21,7 @@ def _data_cache_key() -> str:
 from jarvis.app_links import (
     RECALLPULSE_CLOUD_URL,
     RO_GUARD_CLOUD_URL,
+    resolve_fixed_ops_hub_url,
     resolve_recallpulse_url,
     resolve_ro_guard_url,
     using_production_cloud,
@@ -31,9 +33,7 @@ from jarvis.hud_theme import (
     build_static_brief,
     inject_hud_theme,
     render_app_launcher_links,
-    render_command_center,
-    render_command_brief_panel,
-    render_command_center_kpi_nav,
+    render_command_center_full,
     render_header,
     render_quick_launch_chips,
 )
@@ -55,6 +55,7 @@ from jarvis.supabase_client import (
     load_recall_pulse_full_bundle,
     load_recall_pulse_snapshot,
     load_review_dataframe,
+    prepare_month_to_date_review_bundle,
 )
 from jarvis.voice import (
     default_tts_voice,
@@ -94,11 +95,44 @@ MORNING_BRIEF_PROMPT = (
 
 # Single source of truth: jarvis/BUILD (stamped into logs on server start).
 _BUILD_FILE = PROJECT_ROOT / "BUILD"
+_RUNNING_BUILD_FILE = PROJECT_ROOT.parent / "chat" / "logs" / "jarvis-running-build.txt"
 JARVIS_BUILD = (
     _BUILD_FILE.read_text(encoding="utf-8").strip()
     if _BUILD_FILE.is_file()
     else "unknown"
 )
+_VOICE_BOOTSTRAP_SCRIPT = PROJECT_ROOT / "scripts" / "jarvis-voice-terminal.sh"
+
+
+def _running_build() -> str:
+    if not _RUNNING_BUILD_FILE.is_file():
+        return ""
+    try:
+        return _RUNNING_BUILD_FILE.read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
+def _bootstrap_hands_free_voice() -> None:
+    """Bookmark opens http://127.0.0.1:8765 directly — start voice if missing."""
+    if st.session_state.get("jarvis_voice_bootstrapped"):
+        return
+    st.session_state.jarvis_voice_bootstrapped = True
+    if is_listener_running():
+        return
+    script = _VOICE_BOOTSTRAP_SCRIPT
+    if not script.is_file():
+        return
+    try:
+        subprocess.Popen(
+            ["/bin/bash", str(script)],
+            cwd=str(PROJECT_ROOT),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except OSError:
+        pass
 
 
 _MAIN_TABS = ("dashboards", "chat", "voice")
@@ -196,92 +230,118 @@ def _render_voice_tab(
     voice_name: str,
 ) -> None:
     voice_ok, voice_msg = voice_stack_status()
+    hands_free = is_listener_running()
 
     st.markdown(
         '<div class="hud-panel-title">Voice Link</div>',
         unsafe_allow_html=True,
     )
-    st.caption(
-        "Record a question with your microphone. Speech is transcribed **on this Mac** "
-        "(Whisper). Answers can be read aloud with macOS **say**."
-    )
 
-    if not voice_ok:
-        st.warning(voice_msg)
-        st.code("python3 -m pip install -r ../jarvis/requirements.txt\nbrew install ffmpeg", language="bash")
-    elif not disabled:
-        st.success(voice_msg)
+    if hands_free:
+        vs = read_voice_state()
+        state_label = str(vs.get("state") or "idle").replace("_", " ")
+        detail = str(vs.get("detail") or "").strip()
+        st.success(
+            f"**Hands-free listening** — say **\"Hey Jarvis\"**, then your question. "
+            f"Status: {state_label}" + (f" ({detail})" if detail else "")
+        )
+        st.caption(
+            "No buttons needed. JARVIS answers out loud and keeps listening for the next "
+            "\"Hey Jarvis\"."
+        )
+    else:
+        st.info(
+            "Hands-free listener is starting… If the orb stays offline after a minute, "
+            "double-click **JARVIS FIX** on your Desktop, then allow **Microphone** for "
+            "**Python** in System Settings → Privacy & Security."
+        )
 
-    recording = st.audio_input(
-        "Tap to record, then click **Transmit**",
-        key="jarvis_voice_input",
-    )
+    with st.expander("Browser mic (optional fallback — click to record)"):
+        st.caption(
+            "Only use this if hands-free is unavailable. Speech is transcribed **on this Mac** "
+            "(Whisper). Answers can be read aloud with macOS **say**."
+        )
 
-    if recording is not None:
-        st.audio(recording, format="audio/wav")
-
-    ask_voice = st.button(
-        "Transmit",
-        type="primary",
-        disabled=disabled or not voice_ok or recording is None,
-        use_container_width=True,
-    )
-
-    if ask_voice and recording is not None:
-        audio_bytes = recording.getvalue()
-        st.session_state["jarvis_browser_voice"] = {
-            "state": VOICE_LISTENING,
-            "detail": "Transcribing",
-        }
-        with st.spinner("Transcribing locally…"):
-            transcript, tx_err = transcribe_audio(audio_bytes, model_size=whisper_size)
-        if tx_err:
-            st.session_state.pop("jarvis_browser_voice", None)
-            st.error(tx_err)
-            return
-
-        st.markdown("**You said:**")
-        st.info(transcript)
-
-        st.session_state["jarvis_browser_voice"] = {
-            "state": VOICE_THINKING,
-            "detail": "Thinking",
-        }
-        with st.spinner("Processing…"):
-            answer, err = ask_jarvis(
-                transcript,
-                context,
-                model=selected_model,
-                history=st.session_state.jarvis_messages[-6:],
+        if not voice_ok:
+            st.warning(voice_msg)
+            st.code(
+                "python3 -m pip install -r ../jarvis/requirements.txt\nbrew install ffmpeg",
+                language="bash",
             )
-        if err:
-            st.session_state.pop("jarvis_browser_voice", None)
-            st.error(err)
-            _append_exchange(transcript, f"⚠️ {err}")
-            st.rerun()
-            return
+        elif not disabled:
+            st.success(voice_msg)
 
-        st.markdown("**JARVIS:**")
-        st.success(answer)
-        _append_exchange(transcript, answer)
+        recording = st.audio_input(
+            "Tap to record, then click **Transmit**",
+            key="jarvis_voice_input",
+        )
 
-        if speak_answers:
+        if recording is not None:
+            st.audio(recording, format="audio/wav")
+
+        ask_voice = st.button(
+            "Transmit",
+            type="primary",
+            disabled=disabled or not voice_ok or recording is None,
+            use_container_width=True,
+        )
+
+        if ask_voice and recording is not None:
+            audio_bytes = recording.getvalue()
             st.session_state["jarvis_browser_voice"] = {
-                "state": VOICE_SPEAKING,
-                "detail": "Speaking answer",
+                "state": VOICE_LISTENING,
+                "detail": "Transcribing",
             }
-            with st.spinner("Speaking answer…"):
-                audio_out, sp_err = speak_text(answer, voice=voice_name)
-            if sp_err:
-                st.warning(sp_err)
-            elif audio_out:
-                st.audio(audio_out, format="audio/aiff")
-        st.session_state.pop("jarvis_browser_voice", None)
-        st.rerun()
+            with st.spinner("Transcribing locally…"):
+                transcript, tx_err = transcribe_audio(audio_bytes, model_size=whisper_size)
+            if tx_err:
+                st.session_state.pop("jarvis_browser_voice", None)
+                st.error(tx_err)
+                return
+
+            st.markdown("**You said:**")
+            st.info(transcript)
+
+            st.session_state["jarvis_browser_voice"] = {
+                "state": VOICE_THINKING,
+                "detail": "Thinking",
+            }
+            with st.spinner("Processing…"):
+                answer, err = ask_jarvis(
+                    transcript,
+                    context,
+                    model=selected_model,
+                    history=st.session_state.jarvis_messages[-6:],
+                )
+            if err:
+                st.session_state.pop("jarvis_browser_voice", None)
+                st.error(err)
+                _append_exchange(transcript, f"⚠️ {err}")
+                st.rerun()
+                return
+
+            st.markdown("**JARVIS:**")
+            st.success(answer)
+            _append_exchange(transcript, answer)
+
+            if speak_answers:
+                st.session_state["jarvis_browser_voice"] = {
+                    "state": VOICE_SPEAKING,
+                    "detail": "Speaking answer",
+                }
+                with st.spinner("Speaking answer…"):
+                    audio_out, sp_err = speak_text(answer, voice=voice_name)
+                if sp_err:
+                    st.warning(sp_err)
+                elif audio_out:
+                    st.audio(audio_out, format="audio/aiff")
+            st.session_state.pop("jarvis_browser_voice", None)
+            st.rerun()
 
 
 def main() -> None:
     _ensure_chat_state()
+    _bootstrap_hands_free_voice()
     inject_hud_theme(kiosk_mode=bool(st.session_state.get("hud_kiosk_mode")))
 
     cache_key = _data_cache_key()
@@ -332,9 +392,9 @@ def main() -> None:
         )
         popps_err = ""
 
-    metrics = load_metrics(df) if not df.empty else {}
+    scoped_df, metrics, report_period_label = prepare_month_to_date_review_bundle(df)
     context = build_context(
-        df,
+        scoped_df,
         metrics,
         popps_text=popps_text,
         recall_pulse_text=recall_text,
@@ -343,7 +403,7 @@ def main() -> None:
     ollama_ok, ollama_msg = ping()
     models, models_err = list_models()
     model_options = models or [OLLAMA_MODEL]
-    has_reviews = not df.empty
+    has_reviews = not scoped_df.empty
     has_popps = bool(popps_text)
     has_recall = (
         bool(recall_text)
@@ -362,9 +422,11 @@ def main() -> None:
 
     ro_url, _ro_note = resolve_ro_guard_url()
     rp_url, _rp_note = resolve_recallpulse_url()
+    foh_url, _foh_note = resolve_fixed_ops_hub_url()
     render_quick_launch_chips(
         ro_guard_url=ro_url,
         recallpulse_url=rp_url,
+        fixed_ops_hub_url=foh_url,
         kiosk_mode=bool(st.session_state.get("hud_kiosk_mode")),
     )
 
@@ -397,24 +459,13 @@ def main() -> None:
                 "voice_state": str(voice_info_live.get("state") or VOICE_OFFLINE),
                 "voice_detail": str(voice_info_live.get("detail") or ""),
                 "data_pulse": data_pulse,
-                "include_brief": False,
             }
-            cc_params = inspect.signature(render_command_center).parameters
-            render_command_center(
+            cc_params = inspect.signature(render_command_center_full).parameters
+            render_command_center_full(
                 **{k: v for k, v in cc_kwargs.items() if k in cc_params}
             )
 
         command_center_orb()
-        render_command_center_kpi_nav(
-            metrics=metrics or {},
-            recall_metrics=recall_metrics or {},
-            recall_declined_metrics=recall_declined_metrics or {},
-            popps_daze=popps_daze,
-        )
-        render_command_brief_panel(
-            brief_text=_current_brief(metrics),
-            ai_brief_active=bool(st.session_state.get("morning_brief")),
-        )
 
     with brief_btn_col:
         st.markdown("<div style='height:2.5rem'></div>", unsafe_allow_html=True)
@@ -486,21 +537,25 @@ def main() -> None:
                 f"Voice link · {str(vs.get('state') or 'idle').replace('_', ' ')}"
             )
         st.markdown("---")
-        st.markdown("### Open apps (production cloud)")
+        st.markdown("### Open apps")
         if using_production_cloud():
             st.success("Links open the live cloud apps — not local dev copies.")
         else:
-            st.warning("A link points at localhost — users will not see those changes.")
+            st.warning("A link points at localhost — starts on this Mac when you click it.")
         ro_note = _ro_note
         rp_note = _rp_note
+        foh_note = _foh_note
         render_app_launcher_links(
             ro_guard_url=ro_url,
             recallpulse_url=rp_url,
+            fixed_ops_hub_url=foh_url,
         )
         st.caption(f"RO Guard · {ro_note}")
         st.caption(f"`{ro_url}`")
         st.caption(f"RecallPulse · {rp_note}")
         st.caption(f"`{rp_url}`")
+        st.caption(f"Fixed Ops Hub · {foh_note}")
+        st.caption(f"`{foh_url}`")
         with st.expander("Push changes so users see them"):
             st.markdown(
                 f"""
@@ -509,6 +564,10 @@ Streamlit Cloud redeploys **{RO_GUARD_CLOUD_URL}** automatically.
 
 **RecallPulse** — edit `~/Projects/recall-pulse/`, commit, push to GitHub.
 Vercel redeploys **{RECALLPULSE_CLOUD_URL}** automatically (~1 min).
+
+**Fixed Ops Hub** — edit `~/Projects/fixed-ops-hub/`, commit, push to GitHub.
+Streamlit Cloud redeploys **https://fixed-ops-hub.streamlit.app** automatically.
+Until then, the button starts the local copy on this Mac (`localhost:8510`).
 
 JARVIS itself is local-only; it reads cloud data via Supabase snapshots.
                 """.strip()
@@ -571,7 +630,18 @@ JARVIS itself is local-only; it reads cloud data via Supabase snapshots.
 
         st.markdown("---")
         st.markdown("### Data")
+        running_build = _running_build()
+        if running_build and running_build != JARVIS_BUILD:
+            st.error(
+                f"Stale JARVIS server (running `{running_build}`, latest `{JARVIS_BUILD}`). "
+                "Double-click **JARVIS FIX** on your Desktop."
+            )
         st.caption(f"Build: `{JARVIS_BUILD}` · snapshot `{cache_key[:24]}`")
+        if not is_listener_running():
+            st.warning(
+                "Hands-free voice is starting… Say **Hey Jarvis** after a few seconds. "
+                "If the orb stays offline, run **JARVIS FIX**."
+            )
         snap = load_snapshot()
         if snap:
             rc = len(snap.get("recallpulse_recalls") or [])
@@ -616,9 +686,9 @@ JARVIS itself is local-only; it reads cloud data via Supabase snapshots.
         '<div class="hud-command-brief" style="margin-top:0.5rem">'
         '<div class="hud-panel-title">Hands-free mode</div>'
         '<div class="hud-brief" style="font-size:0.95rem">'
-        "Double-click <strong>JARVIS Voice</strong> on your Desktop, or run "
-        "<code>../jarvis/listen.sh</code> — then say <strong>\"Hey Jarvis\"</strong> "
-        "(keeps listening for your next question)."
+        "Say <strong>\"Hey Jarvis\"</strong> anytime — the mic listener starts with JARVIS "
+        "(no buttons). First time only: allow <strong>Microphone</strong> for Python or "
+        "<strong>JARVIS Voice</strong> in System Settings → Privacy."
         "</div></div>",
         unsafe_allow_html=True,
     )
@@ -639,11 +709,12 @@ JARVIS itself is local-only; it reads cloud data via Supabase snapshots.
 
     if st.session_state.jarvis_main_tab == "dashboards":
         st.caption(
-            f"Loaded · RO Guard {len(df):,} · RecallPulse {len(recall_recalls):,} · "
+            f"RO Guard · {report_period_label or 'Month to date'} · "
+            f"{len(scoped_df):,} reviews in scope · RecallPulse {len(recall_recalls):,} · "
             f"Declined {len(recall_declined):,} · build `{JARVIS_BUILD}`"
         )
         dash_kwargs = {
-            "df": df,
+            "df": scoped_df,
             "metrics": metrics,
             "popps_entry": popps_entry,
             "popps_reviews": popps_reviews,

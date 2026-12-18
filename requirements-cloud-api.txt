@@ -1,0 +1,6 @@
+# Ops Command cloud API — lean deps (no voice / Streamlit).
+pandas>=2.0.0
+supabase>=2.0.0
+PyPDF2>=3.0.0
+fpdf2>=2.7.0
+python-dotenv>=1.0.0

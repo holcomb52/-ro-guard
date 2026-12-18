@@ -40,6 +40,254 @@ def _needs_follow_up(status: str) -> bool:
     return str(status or "").strip() not in NO_FOLLOW_UP_STATUSES
 
 
+def _agent_display(name: Any) -> str:
+    text = str(name or "").strip()
+    return text if text else "Unassigned"
+
+
+def _agent_key(name: Any) -> str:
+    return " ".join(_agent_display(name).lower().split())
+
+
+def _derive_login_hints(display_name: str) -> list[str]:
+    parts = _agent_display(display_name).lower().split()
+    if len(parts) < 2:
+        return []
+    first, last = parts[0], parts[-1]
+    hints: list[str] = []
+    if first and last:
+        hints.append(f"{first[0]}{last}")
+        hints.append(f"{first}{last}")
+    return hints
+
+
+def build_agent_alias_map(team_agents: pd.DataFrame | None) -> dict[str, str]:
+    """Map login/alias keys → roster display name (mirrors RecallPulse agentAliases)."""
+    alias_map: dict[str, str] = {}
+
+    def set_alias(alias: str, display: str) -> None:
+        key = _agent_key(alias)
+        if not key or key == "unassigned":
+            return
+        existing = alias_map.get(key)
+        if existing and existing != display:
+            return
+        alias_map[key] = display
+
+    if team_agents is None or team_agents.empty:
+        return alias_map
+
+    rows = team_agents.to_dict(orient="records")
+    active_rows = [
+        row
+        for row in rows
+        if bool(row.get("active", True))
+    ]
+
+    for row in rows:
+        display = _agent_display(row.get("name"))
+        if display == "Unassigned":
+            continue
+        set_alias(display, display)
+        aliases = row.get("aliases") or []
+        if isinstance(aliases, str):
+            aliases = [a.strip() for a in aliases.split(",") if a.strip()]
+        if isinstance(aliases, list):
+            for alias in aliases:
+                set_alias(str(alias), display)
+
+    for row in active_rows:
+        display = _agent_display(row.get("name"))
+        if display == "Unassigned":
+            continue
+        email = str(row.get("email") or "").strip()
+        local = email.split("@")[0].strip().lower() if email else ""
+        if local:
+            set_alias(local, display)
+        for hint in _derive_login_hints(display):
+            set_alias(hint, display)
+
+    last_counts: dict[str, int] = {}
+    for row in active_rows:
+        parts = _agent_display(row.get("name")).lower().split()
+        if len(parts) >= 2:
+            last = parts[-1]
+            last_counts[last] = last_counts.get(last, 0) + 1
+    for row in active_rows:
+        display = _agent_display(row.get("name"))
+        parts = display.lower().split()
+        if len(parts) >= 2 and last_counts.get(parts[-1], 0) == 1:
+            set_alias(parts[-1], display)
+
+    return alias_map
+
+
+def resolve_agent_display_name(raw: Any, alias_map: dict[str, str]) -> str:
+    display = _agent_display(raw)
+    if display == "Unassigned":
+        return display
+    return alias_map.get(_agent_key(display), display)
+
+
+def _extra_dict(value: Any) -> dict[str, Any]:
+    if isinstance(value, dict):
+        return value
+    if isinstance(value, str) and value.strip().startswith("{"):
+        try:
+            import json
+
+            parsed = json.loads(value)
+            return parsed if isinstance(parsed, dict) else {}
+        except Exception:
+            return {}
+    return {}
+
+
+def _has_appointment_details(row: pd.Series) -> bool:
+    extra = _extra_dict(row.get("extra"))
+    return bool(str(extra.get("appointment_date") or "").strip()) and bool(
+        str(extra.get("appointment_time") or "").strip()
+    )
+
+
+def _appointment_visit_key(row: pd.Series) -> str:
+    """VIN + appointment date/time — same visit identity as RecallPulse."""
+    extra = _extra_dict(row.get("extra"))
+    vin = str(row.get("vin") or "").strip().upper()
+    appt_date = str(extra.get("appointment_date") or "").strip()
+    appt_time = str(extra.get("appointment_time") or "").strip()
+    if vin and appt_date and appt_time:
+        return f"vin:{vin}|{appt_date}|{appt_time}"
+    if vin and appt_date:
+        return f"vin:{vin}|{appt_date}"
+    return f"recall:{row.get('id')}"
+
+
+def _detail_to_scheduled(detail: Any) -> bool:
+    if isinstance(detail, dict):
+        return str(detail.get("to") or "").strip() == "scheduled"
+    if isinstance(detail, str) and detail.strip().startswith("{"):
+        try:
+            import json
+
+            parsed = json.loads(detail)
+            return isinstance(parsed, dict) and str(parsed.get("to") or "").strip() == "scheduled"
+        except Exception:
+            return False
+    return False
+
+
+def _as_naive_timestamp_series(series: pd.Series) -> pd.Series:
+    parsed = pd.to_datetime(series, errors="coerce")
+    try:
+        if getattr(parsed.dt, "tz", None) is not None:
+            return parsed.dt.tz_convert(None)
+    except Exception:
+        pass
+    return parsed
+
+
+def count_agent_appointments_set(
+    recalls: pd.DataFrame,
+    call_logs: pd.DataFrame | None,
+    activity: pd.DataFrame | None,
+    *,
+    start_date: Any = None,
+    end_date: Any = None,
+    alias_map: dict[str, str] | None = None,
+) -> pd.DataFrame:
+    """
+    Match RecallPulse countAgentAppointmentsSetInRange.
+
+    ``call_logs`` / ``activity`` should already be filtered to the report range.
+    ``recalls`` should be the full (or wide) recall set so visit keys and the
+    assigned-agent fallback still resolve when the recall was imported earlier.
+    """
+    alias_map = alias_map or {}
+    if recalls is None:
+        recalls = pd.DataFrame()
+
+    by_id: dict[str, pd.Series] = {}
+    if not recalls.empty and "id" in recalls.columns:
+        for _, row in recalls.iterrows():
+            by_id[str(row.get("id"))] = row
+
+    named_call_ids: set[str] = set()
+    named_activity_ids: set[str] = set()
+    agent_to_ids: dict[str, set[str]] = {}
+
+    def credit(agent_raw: Any, recall_id: str) -> None:
+        rid = str(recall_id or "").strip()
+        if not rid:
+            return
+        display = resolve_agent_display_name(agent_raw, alias_map)
+        if display == "Unassigned":
+            return
+        agent_to_ids.setdefault(display, set()).add(rid)
+
+    if call_logs is not None and not call_logs.empty and "outcome" in call_logs.columns:
+        scheduled = call_logs[call_logs["outcome"].astype(str).str.strip() == "scheduled"]
+        for _, row in scheduled.iterrows():
+            rid = str(row.get("recall_id") or "").strip()
+            agent = str(row.get("agent") or "").strip()
+            if agent and agent != "Unassigned":
+                named_call_ids.add(rid)
+            credit(agent, rid)
+
+    if activity is not None and not activity.empty and "type" in activity.columns:
+        status_changes = activity[activity["type"].astype(str).str.strip() == "status_change"]
+        for _, row in status_changes.iterrows():
+            if not _detail_to_scheduled(row.get("detail")):
+                continue
+            rid = str(row.get("recall_id") or "").strip()
+            agent = str(row.get("agent") or "").strip()
+            if agent and agent != "Unassigned":
+                named_activity_ids.add(rid)
+            credit(agent, rid)
+
+    # Fallback: booked via status/date without a named booking agent on call/activity.
+    if not recalls.empty and "status" in recalls.columns:
+        status_ts = (
+            _as_naive_timestamp_series(recalls["status_updated_at"])
+            if "status_updated_at" in recalls.columns
+            else pd.Series(pd.NaT, index=recalls.index)
+        )
+        for idx, row in recalls.iterrows():
+            if str(row.get("status") or "").strip() != "scheduled":
+                continue
+            if not _has_appointment_details(row):
+                continue
+            ts = status_ts.loc[idx] if idx in status_ts.index else pd.NaT
+            if pd.isna(ts):
+                continue
+            day = ts.date() if hasattr(ts, "date") else None
+            if day is None:
+                continue
+            if start_date is not None and day < start_date:
+                continue
+            if end_date is not None and day > end_date:
+                continue
+            rid = str(row.get("id") or "").strip()
+            if not rid or rid in named_call_ids or rid in named_activity_ids:
+                continue
+            credit(row.get("assigned_agent"), rid)
+
+    rows: list[dict[str, Any]] = []
+    for agent, recall_ids in agent_to_ids.items():
+        visit_keys: set[str] = set()
+        for rid in recall_ids:
+            row = by_id.get(rid)
+            if row is not None:
+                visit_keys.add(_appointment_visit_key(row))
+            else:
+                visit_keys.add(f"recall:{rid}")
+        rows.append({"agent": agent, "appointments": len(visit_keys)})
+
+    if not rows:
+        return pd.DataFrame(columns=["agent", "appointments"])
+    return pd.DataFrame(rows).sort_values("appointments", ascending=False)
+
+
 def _pct(n: float, d: float) -> float:
     if d <= 0:
         return 0.0
@@ -159,7 +407,7 @@ def _safe_table_load(label: str, loader) -> tuple[pd.DataFrame, str]:
         return pd.DataFrame(), f"{label}: {exc}"
 
 
-def load_recalls(supabase, *, limit: int = 5000) -> pd.DataFrame:
+def load_recalls(supabase, *, limit: int = 20000) -> pd.DataFrame:
     return _paginated_table(
         supabase,
         "recalls",
@@ -168,7 +416,7 @@ def load_recalls(supabase, *, limit: int = 5000) -> pd.DataFrame:
     )
 
 
-def load_call_logs(supabase, *, limit: int = 3000) -> pd.DataFrame:
+def load_call_logs(supabase, *, limit: int = 15000) -> pd.DataFrame:
     return _paginated_table(
         supabase,
         "call_logs",
@@ -177,7 +425,7 @@ def load_call_logs(supabase, *, limit: int = 3000) -> pd.DataFrame:
     )
 
 
-def load_activity_log(supabase, *, limit: int = 500) -> pd.DataFrame:
+def load_activity_log(supabase, *, limit: int = 20000) -> pd.DataFrame:
     return _paginated_table(
         supabase,
         "activity_log",
@@ -186,12 +434,24 @@ def load_activity_log(supabase, *, limit: int = 500) -> pd.DataFrame:
     )
 
 
+def load_team_agents(supabase, *, limit: int = 200) -> pd.DataFrame:
+    return _paginated_table(
+        supabase,
+        "team_agents",
+        order_col="sort_order",
+        max_rows=limit,
+        desc=False,
+    )
+
+
 def load_declined_service(supabase, *, limit: int = 20000) -> pd.DataFrame:
+    # Smaller pages avoid truncated JSON bodies on large declined_service rows.
     return _paginated_table(
         supabase,
         "declined_service",
         order_col="imported_at",
         max_rows=limit,
+        page_size=250,
     )
 
 
@@ -610,6 +870,11 @@ def compute_recall_metrics(
     call_logs: pd.DataFrame | None = None,
     activity: pd.DataFrame | None = None,
     declined: pd.DataFrame | None = None,
+    *,
+    appointment_recalls: pd.DataFrame | None = None,
+    team_agents: pd.DataFrame | None = None,
+    range_start: Any = None,
+    range_end: Any = None,
 ) -> dict:
     """Aggregate RecallPulse KPIs for dashboards and LLM context."""
     empty = {
@@ -668,19 +933,77 @@ def compute_recall_metrics(
         )
 
     by_agent = pd.DataFrame()
+    agent_stats = pd.DataFrame()
+    alias_map = build_agent_alias_map(team_agents)
+
+    # Extend aliases from names seen in data (bsistrunk ↔ Brandy Sistrunk, etc.).
+    known_names: list[str] = []
     if "assigned_agent" in r.columns:
-        agents = r["assigned_agent"].fillna("").astype(str).str.strip()
-        agents = agents.replace("", "Unassigned")
-        agent_completed = r.assign(_agent=agents).groupby("_agent").agg(
+        known_names.extend(r["assigned_agent"].fillna("").astype(str).tolist())
+    if call_logs is not None and not call_logs.empty and "agent" in call_logs.columns:
+        known_names.extend(call_logs["agent"].fillna("").astype(str).tolist())
+    if activity is not None and not activity.empty and "agent" in activity.columns:
+        known_names.extend(activity["agent"].fillna("").astype(str).tolist())
+    for raw in known_names:
+        display = resolve_agent_display_name(raw, alias_map)
+        if display == "Unassigned" or " " not in display:
+            continue
+        key = _agent_key(display)
+        alias_map.setdefault(key, display)
+        for hint in _derive_login_hints(display):
+            alias_map.setdefault(_agent_key(hint), display)
+
+    if "assigned_agent" in r.columns:
+        agents = r["assigned_agent"].map(lambda v: resolve_agent_display_name(v, alias_map))
+        agent_stats = r.assign(_agent=agents).groupby("_agent").agg(
             recalls=("id", "count"),
             completed=("is_completed", "sum") if "is_completed" in r.columns else ("id", "count"),
+            scheduled_recalls=(
+                ("status", lambda s: int((s.astype(str) == "scheduled").sum()))
+                if "status" in r.columns
+                else ("id", "count")
+            ),
         )
-        calls_by_agent = pd.Series(dtype=int)
-        if call_logs is not None and not call_logs.empty and "agent" in call_logs.columns:
-            calls_by_agent = call_logs["agent"].fillna("").astype(str).str.strip().value_counts()
-        by_agent = agent_completed.reset_index().rename(columns={"_agent": "agent"})
-        by_agent["calls"] = by_agent["agent"].map(calls_by_agent).fillna(0).astype(int)
-        by_agent = by_agent.sort_values("recalls", ascending=False)
+
+    calls_by_agent = pd.Series(dtype=int)
+    if call_logs is not None and not call_logs.empty and "agent" in call_logs.columns:
+        call_agents = call_logs["agent"].map(lambda v: resolve_agent_display_name(v, alias_map))
+        calls_by_agent = call_agents.value_counts()
+
+    appt_source = appointment_recalls if appointment_recalls is not None else r
+    appointments_df = count_agent_appointments_set(
+        appt_source,
+        call_logs,
+        activity,
+        start_date=range_start,
+        end_date=range_end,
+        alias_map=alias_map,
+    )
+    appointments_by_agent = (
+        appointments_df.set_index("agent")["appointments"]
+        if not appointments_df.empty
+        else pd.Series(dtype=int)
+    )
+
+    agent_names = sorted(
+        set(agent_stats.index if not agent_stats.empty else [])
+        | set(calls_by_agent.index)
+        | set(appointments_by_agent.index)
+    )
+    if agent_names:
+        rows: list[dict[str, Any]] = []
+        for name in agent_names:
+            rows.append(
+                {
+                    "agent": name,
+                    "recalls": int(agent_stats.loc[name, "recalls"]) if name in agent_stats.index else 0,
+                    "completed": int(agent_stats.loc[name, "completed"]) if name in agent_stats.index else 0,
+                    "scheduled_recalls": int(agent_stats.loc[name, "scheduled_recalls"]) if name in agent_stats.index else 0,
+                    "calls": int(calls_by_agent.get(name, 0)),
+                    "appointments": int(appointments_by_agent.get(name, 0)),
+                }
+            )
+        by_agent = pd.DataFrame(rows).sort_values(["calls", "appointments", "recalls"], ascending=False)
 
     by_campaign = pd.DataFrame()
     if "campaign" in r.columns:
@@ -796,6 +1119,7 @@ def format_recall_pulse_context(
             lines.append(
                 f"- {_str(row.get('agent'))}: {int(row.get('recalls', 0)):,} recalls assigned, "
                 f"{int(row.get('calls', 0)):,} calls logged, "
+                f"{int(row.get('appointments', 0)):,} appointments set, "
                 f"{int(row.get('completed', 0)):,} completed"
             )
 
@@ -928,8 +1252,10 @@ def format_declined_service_context(
 def load_recall_pulse_bundle(
     supabase,
     *,
-    recall_limit: int = 5000,
+    recall_limit: int = 20000,
     declined_limit: int = 20000,
+    call_limit: int | None = None,
+    activity_limit: int | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame, dict, dict, str]:
     """
     Load RecallPulse tables from Supabase.
@@ -953,10 +1279,18 @@ def load_recall_pulse_bundle(
     )
     if err:
         load_errors.append(err)
-    raw_calls, err = _safe_table_load("call_logs", lambda: load_call_logs(supabase))
+    from jarvis.config import ACTIVITY_LOG_LIMIT, CALL_LOG_LIMIT
+
+    raw_calls, err = _safe_table_load(
+        "call_logs",
+        lambda: load_call_logs(supabase, limit=call_limit or CALL_LOG_LIMIT),
+    )
     if err:
         load_errors.append(err)
-    raw_activity, err = _safe_table_load("activity_log", lambda: load_activity_log(supabase))
+    raw_activity, err = _safe_table_load(
+        "activity_log",
+        lambda: load_activity_log(supabase, limit=activity_limit or ACTIVITY_LOG_LIMIT),
+    )
     if err:
         load_errors.append(err)
     raw_declined, err = _safe_table_load(
@@ -965,6 +1299,13 @@ def load_recall_pulse_bundle(
     )
     if err:
         load_errors.append(err)
+    raw_team_agents, err = _safe_table_load(
+        "team_agents",
+        lambda: load_team_agents(supabase),
+    )
+    if err:
+        # Roster is optional for metrics; keep going without aliases.
+        raw_team_agents = pd.DataFrame()
 
     recalls = normalize_recalls_dataframe(raw_recalls)
     calls = normalize_call_logs_dataframe(raw_calls)
@@ -973,6 +1314,7 @@ def load_recall_pulse_bundle(
     if not activity.empty and "at" in activity.columns:
         activity = activity.copy()
         activity["at"] = pd.to_datetime(activity["at"], errors="coerce")
+    team_agents = raw_team_agents if isinstance(raw_team_agents, pd.DataFrame) else pd.DataFrame()
 
     if recalls.empty and calls.empty and declined.empty:
         access_err = _probe_recallpulse_access(supabase)
@@ -988,12 +1330,26 @@ def load_recall_pulse_bundle(
             "RecallPulse is connected but no recalls, call logs, or declined service lines are in Supabase yet.",
         )
 
-    recall_metrics = compute_recall_metrics(recalls, calls, activity, declined) if not recalls.empty else {}
+    recall_metrics = (
+        compute_recall_metrics(
+            recalls,
+            calls,
+            activity,
+            declined,
+            appointment_recalls=recalls,
+            team_agents=team_agents,
+        )
+        if not recalls.empty
+        else {}
+    )
     if recall_metrics:
         recall_metrics["raw_row_count"] = len(raw_recalls)
         recall_metrics["deduped_row_count"] = len(recalls)
     declined_metrics = compute_declined_metrics(declined, calls, activity)
     note = "; ".join(load_errors)
+    # Attach roster for callers that need aliases (must be stripped before JSON).
+    if isinstance(recall_metrics, dict):
+        recall_metrics = {**recall_metrics, "_team_agents": team_agents}
     return recalls, calls, activity, declined, recall_metrics, declined_metrics, note
 
 

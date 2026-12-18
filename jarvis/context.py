@@ -45,6 +45,11 @@ def _build_review_context(df: pd.DataFrame, metrics: dict) -> str:
     lines = [
         "RO GUARD DATA SNAPSHOT (aggregates + recent reviews)",
         "====================================================",
+    ]
+    period_label = str(metrics.get("report_period_label") or "").strip()
+    if period_label:
+        lines.append(f"Reporting scope: {period_label}")
+    lines.extend([
         f"Reviews in scope: {metrics.get('review_count', 0)}",
         f"Average audit score: {metrics.get('avg_score', 0):.1f}",
         f"Average days to submit: {metrics.get('avg_days_to_submit', 0):.1f}",
@@ -59,7 +64,7 @@ def _build_review_context(df: pd.DataFrame, metrics: dict) -> str:
         f"- Rejected / returned: {metrics.get('rejected_count', 0)}",
         f"- Paid after rejection: {metrics.get('paid_after_rejection_count', 0)}",
         f"- Rejected claim value: ${metrics.get('rejected_value', 0):,.2f}",
-    ]
+    ])
 
     advisor = metrics.get("advisor_summary")
     if isinstance(advisor, pd.DataFrame) and not advisor.empty:

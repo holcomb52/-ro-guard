@@ -7,6 +7,7 @@ import platform
 import re
 import subprocess
 import tempfile
+import time
 import wave
 from pathlib import Path
 
@@ -15,7 +16,7 @@ import numpy as np
 _whisper_models: dict[str, object] = {}
 _installed_voices: list[str] | None = None
 
-# Best-first macOS voices for JARVIS (British/mature voices first).
+# Best-first macOS voices — Daniel Enhanced unless user picks a Premium voice in .env.
 _VOICE_PREFERENCE = (
     "Daniel (Enhanced)",
     "Daniel",
@@ -37,6 +38,141 @@ def _digits_for_speech(number_text: str) -> str:
     if not digits:
         return number_text
     return " ".join(digits)
+
+
+_FOLLOWUP_MARKERS = (
+    "what's next",
+    "what is next",
+    "whats next",
+    "what would you like",
+    "what else",
+    "anything else",
+    "any other questions",
+    "another question",
+    "how can i help",
+    "how else can i",
+    "let me know if",
+    "let me know what",
+    "let me know when",
+    "just let me know",
+    "would you like me to",
+    "would you like to know",
+    "would you like anything",
+    "do you want to know",
+    "do you want me to",
+    "want to know more",
+    "need anything else",
+    "need any more",
+    "if you need anything",
+    "if you have any",
+    "if you'd like",
+    "if you would like",
+    "go ahead and ask",
+    "just ask",
+    "just say",
+    "feel free to ask",
+    "happy to help with more",
+    "i'm listening",
+    "i am listening",
+    "i'm here if",
+    "i am here if",
+    "i'm here to help",
+    "i am here to help",
+    "ask me anything",
+    "ask away",
+    "shoot if you",
+    "that's all for now",
+    "that is all for now",
+    "hope that helps",
+    "does that help",
+    "make sense",
+    "shall i",
+    "should i",
+    "can i help",
+    "want me to",
+    "need me to",
+    "would you like",
+    "do you need",
+    "are you interested",
+    "curious about",
+    "wondering if",
+    "like to hear",
+    "like to know",
+    "tell me if",
+    "tell me what",
+    "what do you think",
+    "what about",
+    "how about",
+    "ready for",
+    "want the",
+    "need the",
+)
+
+_TRAILING_FOLLOWUP_RE = re.compile(
+    r"(?i)(?:\s|[,;—–-]+)(?:"
+    r"what(?:'s| is|s)? next[^.!?]*[.!?]?|"
+    r"anything else[^.!?]*[.!?]?|"
+    r"let me know[^.!?]*[.!?]?|"
+    r"how can i help[^.!?]*[.!?]?|"
+    r"feel free to (?:ask|let me know)[^.!?]*[.!?]?|"
+    r"just (?:ask|let me know|say)[^.!?]*[.!?]?|"
+    r"if you (?:need|want|have)[^.!?]*[.!?]?|"
+    r"would you like[^.!?]*[.!?]?|"
+    r"do you want[^.!?]*[.!?]?|"
+    r"go ahead[^.!?]*[.!?]?|"
+    r"i(?:'m| am) (?:listening|here)[^.!?]*[.!?]?"
+    r")\s*$"
+)
+
+
+def strip_followups(text: str) -> str:
+    """Remove chatty closing invitations (e.g. 'What's next?') — answer and stop."""
+    original = str(text or "").strip()
+    if not original:
+        return original
+
+    cleaned = original.replace("—", ". ").replace("–", ". ")
+    for _ in range(6):
+        parts = re.split(r"(?<=[.!?])\s+", cleaned)
+        changed = False
+        while parts:
+            tail = parts[-1].strip().lower()
+            if any(marker in tail for marker in _FOLLOWUP_MARKERS):
+                parts.pop()
+                changed = True
+                continue
+            break
+        next_cleaned = " ".join(parts).strip()
+        next_cleaned = _TRAILING_FOLLOWUP_RE.sub("", next_cleaned).strip()
+        if not changed and next_cleaned == cleaned:
+            break
+        cleaned = next_cleaned
+
+    cleaned = re.sub(r"\s+([.!?])", r"\1", cleaned)
+    cleaned = re.sub(r"\s{2,}", " ", cleaned).strip()
+    return cleaned if cleaned else original
+
+
+def strip_spoken_followups(text: str) -> str:
+    """Alias for TTS path."""
+    return strip_spoken_answer(text)
+
+
+def strip_spoken_answer(text: str) -> str:
+    """Voice answers: drop follow-ups and any closing question sentence."""
+    cleaned = strip_followups(text)
+    if not cleaned:
+        return cleaned
+    parts = re.split(r"(?<=[.!?])\s+", cleaned)
+    while parts:
+        tail = parts[-1].strip()
+        lower = tail.lower()
+        if tail.endswith("?") or any(marker in lower for marker in _FOLLOWUP_MARKERS):
+            parts.pop()
+            continue
+        break
+    cleaned = " ".join(parts).strip()
+    return cleaned if cleaned else strip_followups(text)
 
 
 def format_text_for_speech(text: str) -> str:
@@ -64,6 +200,35 @@ def format_text_for_speech(text: str) -> str:
         spoken,
     )
     return spoken
+
+
+def humanize_for_speech(text: str) -> str:
+    """Strip markdown and add brief pauses so macOS say sounds less robotic."""
+    spoken = " ".join(str(text or "").split())
+    if not spoken:
+        return spoken
+
+    spoken = re.sub(r"\*\*([^*]+)\*\*", r"\1", spoken)
+    spoken = re.sub(r"\*([^*]+)\*", r"\1", spoken)
+    spoken = re.sub(r"`([^`]+)`", r"\1", spoken)
+    spoken = re.sub(r"^#+\s*", "", spoken, flags=re.MULTILINE)
+    spoken = re.sub(r"(?m)^\s*[-•*]\s+", "", spoken)
+    spoken = spoken.replace("—", ", ").replace("–", ", ").replace(";", ",")
+    spoken = re.sub(r"\s*,\s*,", ", ", spoken)
+    spoken = re.sub(r"\s{2,}", " ", spoken).strip()
+    # Light comma pause — sentence-by-sentence delivery handles the rest.
+    spoken = re.sub(r",\s+", ", [[slnc 120]] ", spoken)
+    return spoken
+
+
+def _speech_sentences(text: str) -> list[str]:
+    """Split into short phrases for natural pacing (not one long robotic block)."""
+    plain = re.sub(r"\[\[[^\]]+\]\]", " ", str(text or ""))
+    plain = " ".join(plain.split())
+    if not plain:
+        return []
+    parts = re.split(r"(?<=[.!?])\s+", plain)
+    return [part.strip() for part in parts if part.strip()]
 
 
 def wake_word_stack_status() -> tuple[bool, str]:
@@ -157,10 +322,10 @@ def transcribe_array(
 ) -> tuple[str, str]:
     mono = np.asarray(audio, dtype=np.float32).reshape(-1)
     if mono.size < int(samplerate * 0.35):
-        return "", "I didn't catch the question — try again right after I'm listening."
+        return "", "I didn't catch the question — try again after the chime."
     peak = float(np.max(np.abs(mono))) if mono.size else 0.0
     if peak < 0.004:
-        return "", "I didn't catch the question — speak a little louder after I'm listening."
+        return "", "I didn't catch the question — speak a little louder after the chime."
     # Quiet mics confuse Whisper; normalize before STT.
     mono = np.clip(mono * (0.85 / peak), -1.0, 1.0)
 
@@ -182,7 +347,7 @@ def transcribe_array(
             )
         text = " ".join(seg.text.strip() for seg in segments if seg.text.strip()).strip()
         if not text:
-            return "", "Could not understand — try asking again right after I'm listening."
+            return "", "Could not understand — try asking again after the chime."
         return text, ""
     except Exception as exc:
         hint = ""
@@ -289,7 +454,7 @@ def record_until_silence(
     if not frames or speech_chunks < min_speech_chunks:
         return (
             np.array([], dtype=np.float32),
-            "I didn't hear a question — ask right after I say I'm listening.",
+            "I didn't hear a question — ask right after the chime.",
         )
 
     return np.concatenate(frames, axis=0), ""
@@ -346,6 +511,14 @@ def resolve_tts_voice(preferred: str | None = None) -> str:
     for name in _VOICE_PREFERENCE:
         if name in installed:
             return name
+    # Prefer any Enhanced / Premium English voice before legacy defaults.
+    for name in _load_installed_voices():
+        lower = name.lower()
+        if "enhanced" in lower or "premium" in lower:
+            if "english" in lower or name.endswith("en_US") or name.endswith("en_GB"):
+                return name
+            if "Daniel" in name or "Samantha" in name or "Ava" in name:
+                return name
     return next(iter(installed), "Daniel")
 
 
@@ -358,8 +531,21 @@ def list_mac_voices() -> list[str]:
     return ordered[:12] or ["Daniel"]
 
 
+def _prepare_speech_text(text: str) -> str:
+    clean = format_text_for_speech(strip_spoken_followups(" ".join(str(text or "").split())))
+    return humanize_for_speech(clean)
+
+
 def _say_args(*, voice: str, rate: int) -> list[str]:
     return ["say", "-v", voice, "-r", str(rate)]
+
+
+def _speak_phrase(phrase: str, *, voice: str, rate: int) -> None:
+    subprocess.run(
+        [*_say_args(voice=voice, rate=rate), phrase],
+        check=True,
+        timeout=90,
+    )
 
 
 def speak_aloud(text: str, *, voice: str | None = None, rate: int | None = None) -> str:
@@ -371,17 +557,13 @@ def speak_aloud(text: str, *, voice: str | None = None, rate: int | None = None)
 
     resolved_voice = resolve_tts_voice(voice or TTS_VOICE or None)
     speech_rate = TTS_RATE if rate is None else rate
-    clean = format_text_for_speech(" ".join(str(text or "").split()))
+    clean = _prepare_speech_text(text)
     if not clean:
         return "Nothing to speak."
-    if len(clean) > 900:
-        clean = _trim_for_speech(clean, max_chars=900)
+    if len(clean) > 1200:
+        clean = _trim_for_speech(clean, max_chars=1200)
     try:
-        subprocess.run(
-            [*_say_args(voice=resolved_voice, rate=speech_rate), clean],
-            check=True,
-            timeout=120,
-        )
+        _speak_phrase(clean, voice=resolved_voice, rate=speech_rate)
         return ""
     except Exception as exc:
         return str(exc)
@@ -407,11 +589,11 @@ def speak_text(text: str, *, voice: str | None = None, rate: int | None = None) 
 
     resolved_voice = resolve_tts_voice(voice or TTS_VOICE or None)
     speech_rate = TTS_RATE if rate is None else rate
-    clean = format_text_for_speech(" ".join(str(text or "").split()))
+    clean = _prepare_speech_text(text)
     if not clean:
         return None, "Nothing to speak."
-    if len(clean) > 900:
-        clean = _trim_for_speech(clean, max_chars=900)
+    if len(clean) > 1200:
+        clean = _trim_for_speech(clean, max_chars=1200)
 
     tmp_path = None
     try:

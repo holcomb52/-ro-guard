@@ -910,16 +910,24 @@ def render_quick_launch_chips(
     *,
     ro_guard_url: str,
     recallpulse_url: str,
+    fixed_ops_hub_url: str = "",
     kiosk_mode: bool = False,
 ) -> None:
     """One-click cloud app launchers above the command center."""
+    from jarvis.app_links import launch_fixed_ops_hub
+
     ro = (ro_guard_url or "").strip()
     rp = (recallpulse_url or "").strip()
-    col_count = 3 + (1 if kiosk_mode else 0)
-    if not ro:
-        col_count -= 1
-    if not rp:
-        col_count -= 1
+    foh = (fixed_ops_hub_url or "").strip()
+    col_count = 1
+    if ro:
+        col_count += 1
+    if rp:
+        col_count += 1
+    if foh:
+        col_count += 1
+    if kiosk_mode:
+        col_count += 1
     col_count = max(col_count, 1)
     cols = st.columns(col_count)
     idx = 0
@@ -943,6 +951,16 @@ def render_quick_launch_chips(
             ):
                 open_external_url(rp)
         idx += 1
+    if foh:
+        with cols[idx]:
+            if st.button(
+                "↗ Fixed Ops",
+                key="hud_chip_fixed_ops",
+                use_container_width=True,
+                help=f"Open {foh}",
+            ):
+                launch_fixed_ops_hub(foh)
+        idx += 1
     with cols[idx]:
         if st.button(
             "↻ Refresh HUD",
@@ -965,10 +983,18 @@ def render_quick_launch_chips(
                 st.rerun()
 
 
-def render_app_launcher_links(*, ro_guard_url: str, recallpulse_url: str) -> None:
+def render_app_launcher_links(
+    *,
+    ro_guard_url: str,
+    recallpulse_url: str,
+    fixed_ops_hub_url: str = "",
+) -> None:
     """Sidebar buttons — macOS `open` so links are not trapped in Streamlit's webview."""
+    from jarvis.app_links import launch_fixed_ops_hub
+
     ro = (ro_guard_url or "").strip()
     rp = (recallpulse_url or "").strip()
+    foh = (fixed_ops_hub_url or "").strip()
     if ro:
         if st.button(
             "RO Guard — warranty · POPPS",
@@ -985,6 +1011,14 @@ def render_app_launcher_links(*, ro_guard_url: str, recallpulse_url: str) -> Non
             help=f"Opens in your default browser: {rp}",
         ):
             open_external_url(rp)
+    if foh:
+        if st.button(
+            "Fixed Ops Hub — payroll · flag sheets",
+            key="jarvis_open_fixed_ops",
+            use_container_width=True,
+            help=f"Opens in your default browser: {foh}",
+        ):
+            launch_fixed_ops_hub(foh)
 
 
 def render_header(*, ollama_ok: bool, data_ok: bool, review_count: int) -> None:
@@ -1032,31 +1066,9 @@ def render_metric_grid(metrics: dict) -> None:
 
 
 def build_static_brief(metrics: dict) -> str:
-    if not metrics or not metrics.get("review_count"):
-        return "No review data loaded yet. Connect Supabase to activate your morning brief."
+    from jarvis.morning_brief import build_static_brief as _build
 
-    pending = int(metrics.get("pending_outcome_count", 0))
-    rejected = int(metrics.get("rejected_count", 0))
-    first_pass = int(metrics.get("first_pass_count", 0))
-    protected = float(metrics.get("protected_value", 0))
-    needs_review = int(metrics.get("needs_review_count", 0))
-
-    focus = []
-    if pending:
-        focus.append(f"{pending} claim(s) still pending an OEM outcome")
-    if rejected:
-        focus.append(f"{rejected} rejection(s) on record")
-    if needs_review:
-        focus.append(f"{needs_review} RO(s) flagged needs review")
-    focus_line = ", ".join(focus) if focus else "no urgent outcome backlog detected"
-
-    return (
-        f"Morning snapshot · {datetime.now().strftime('%A, %B %d')}\n\n"
-        f"You have {metrics.get('review_count', 0):,} reviews in scope with "
-        f"{metrics.get('first_pass_pct_resolved', 0):.1f}% first-pass paid on resolved claims. "
-        f"Average days to submit: {metrics.get('avg_days_to_submit', 0):.1f}. "
-        f"Protected value flagged: ${protected:,.0f}. Priority watch: {focus_line}."
-    )
+    return _build(metrics)
 
 
 def render_brief_panel(*, brief_text: str) -> None:
@@ -1275,6 +1287,40 @@ def render_command_brief_panel(
         f'<div class="hud-brief">{escape(brief_text)}</div></div>',
         unsafe_allow_html=True,
     )
+
+
+def render_command_center_full(
+    *,
+    metrics: dict,
+    recall_metrics: dict | None = None,
+    recall_declined_metrics: dict | None = None,
+    popps_daze: str = "",
+    brief_text: str = "",
+    ai_brief_active: bool = False,
+    voice_state: str = "offline",
+    voice_detail: str = "",
+    data_pulse: bool = False,
+) -> None:
+    """Orb scene + tappable KPI row + morning brief (single import for chat UI)."""
+    render_command_center(
+        metrics=metrics,
+        recall_metrics=recall_metrics,
+        recall_declined_metrics=recall_declined_metrics,
+        popps_daze=popps_daze,
+        brief_text=brief_text,
+        ai_brief_active=ai_brief_active,
+        voice_state=voice_state,
+        voice_detail=voice_detail,
+        data_pulse=data_pulse,
+        include_brief=False,
+    )
+    render_command_center_kpi_nav(
+        metrics=metrics,
+        recall_metrics=recall_metrics,
+        recall_declined_metrics=recall_declined_metrics,
+        popps_daze=popps_daze,
+    )
+    render_command_brief_panel(brief_text=brief_text, ai_brief_active=ai_brief_active)
 
 
 def jump_to_dashboard(section: str) -> None:

@@ -3,7 +3,11 @@
 set -euo pipefail
 
 CHAT_ROOT="$(cd "$(dirname "$0")" && pwd)"
-JARVIS_ROOT="$(cd "$CHAT_ROOT/../jarvis" && pwd)"
+if [[ -f "$CHAT_ROOT/../.env" ]] && [[ -d "$CHAT_ROOT/../jarvis" ]]; then
+  JARVIS_ROOT="$(cd "$CHAT_ROOT/.." && pwd)"
+else
+  JARVIS_ROOT="$(cd "$CHAT_ROOT/../jarvis" && pwd)"
+fi
 PID_FILE="$CHAT_ROOT/logs/browser.pid"
 LOG_FILE="$CHAT_ROOT/logs/browser.log"
 PORT="${JARVIS_PORT:-8765}"

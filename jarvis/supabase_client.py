@@ -2,17 +2,23 @@
 
 from __future__ import annotations
 
+import os
+
 import pandas as pd
 
 from jarvis.cloud_snapshot import cache_note, load_snapshot, rows_to_df, save_snapshot
 from jarvis.config import (
     DECLINED_SERVICE_LIMIT,
+    FIXED_OPS_SUPABASE_KEY,
+    FIXED_OPS_SUPABASE_URL,
     RECALLPULSE_LIMIT,
     RECALLPULSE_SUPABASE_KEY,
     RECALLPULSE_SUPABASE_URL,
     REVIEW_LIMIT,
     SUPABASE_KEY,
     SUPABASE_URL,
+    TOOL_ROOM_SUPABASE_KEY,
+    TOOL_ROOM_SUPABASE_URL,
 )
 from jarvis.popps_snapshot import load_active_popps_bundle, load_popps_context
 from jarvis.recall_pulse_snapshot import (
@@ -26,8 +32,19 @@ from jarvis.recall_pulse_snapshot import (
     normalize_declined_dataframe,
     normalize_recalls_dataframe,
 )
-from jarvis.review_snapshot import compute_roi_metrics, load_reviews, normalize_reviews_dataframe
+from jarvis.context import build_context
+from jarvis.review_snapshot import (
+    compute_roi_metrics,
+    load_reviews,
+    normalize_reviews_dataframe,
+    scope_reviews_month_to_date,
+)
 from jarvis.supabase_rest import SupabaseRestClient
+
+
+def _cloud_api_mode() -> bool:
+    """Railway mobile API — always prefer live Supabase, not Mac snapshot cache."""
+    return os.getenv("JARVIS_CLOUD_API", "").strip().lower() in ("1", "true", "yes")
 
 
 def _rest_client(url: str, key: str) -> SupabaseRestClient | None:
@@ -42,6 +59,16 @@ def get_client() -> SupabaseRestClient | None:
 
 def get_recallpulse_client() -> SupabaseRestClient | None:
     return _rest_client(RECALLPULSE_SUPABASE_URL, RECALLPULSE_SUPABASE_KEY)
+
+
+def get_fixed_ops_client() -> SupabaseRestClient | None:
+    """Payroll tables live in Fixed Ops Hub Supabase, not RO Guard."""
+    return _rest_client(FIXED_OPS_SUPABASE_URL, FIXED_OPS_SUPABASE_KEY) or get_client()
+
+
+def get_tool_room_client() -> SupabaseRestClient | None:
+    """Specialty Tool Room inventory store (separate Supabase project)."""
+    return _rest_client(TOOL_ROOM_SUPABASE_URL, TOOL_ROOM_SUPABASE_KEY)
 
 
 def _connection_error_hint(exc: Exception) -> str:
@@ -125,12 +152,41 @@ def _save_recall_snapshot(
     save_snapshot(snap)
 
 
+def load_cached_voice_context() -> tuple[str, str]:
+    """Fast voice path — local cloud_snapshot.json only (no Supabase network)."""
+    df, err = _load_reviews_from_cache("")
+    recalls, calls, activity, declined, recall_metrics, declined_metrics, recall_err = _load_recall_from_cache(
+        ""
+    )
+    recall_text = ""
+    if not recalls.empty or not declined.empty:
+        recall_text = format_recall_pulse_context(
+            recalls,
+            recall_metrics,
+            call_logs=calls,
+            activity=activity,
+        )
+        if not declined.empty:
+            recall_text = (
+                f"{recall_text}\n\n"
+                f"{format_declined_service_context(declined, declined_metrics, call_logs=calls)}"
+            )
+    if df.empty and not recall_text.strip():
+        return "", err or recall_err or "No cached data — run JARVIS Sync Data on your Desktop."
+    scoped_df, metrics, _label = prepare_month_to_date_review_bundle(df)
+    context = build_context(scoped_df, metrics, popps_text="", recall_pulse_text=recall_text)
+    if not context.strip() or context.startswith("No RO Guard"):
+        return "", err or recall_err or "No data loaded."
+    return context, err or recall_err
+
+
 def load_review_dataframe():
-    snap = load_snapshot()
-    if snap.get("ro_reviews"):
-        cached_df, cached_err = _load_reviews_from_cache("")
-        if not cached_df.empty:
-            return cached_df, cached_err
+    if not _cloud_api_mode():
+        snap = load_snapshot()
+        if snap.get("ro_reviews"):
+            cached_df, cached_err = _load_reviews_from_cache("")
+            if not cached_df.empty:
+                return cached_df, cached_err
     client = get_client()
     if client is None:
         return _load_reviews_from_cache(
@@ -163,6 +219,20 @@ def load_metrics(df: pd.DataFrame) -> dict:
     if df.empty:
         return {}
     return compute_roi_metrics(df)
+
+
+def prepare_month_to_date_review_bundle(
+    df: pd.DataFrame,
+) -> tuple[pd.DataFrame, dict, str]:
+    """Filter reviews to calendar month-to-date, same as RO Guard Reporting Overview."""
+    scoped, start_date, end_date, label = scope_reviews_month_to_date(df)
+    metrics = compute_roi_metrics(scoped)
+    metrics["report_scope"] = "month_to_date"
+    metrics["report_period_label"] = label
+    metrics["report_period_start"] = start_date.isoformat()
+    metrics["report_period_end"] = end_date.isoformat()
+    metrics["total_review_count"] = len(normalize_reviews_dataframe(df))
+    return scoped, metrics, label
 
 
 def load_popps_snapshot() -> tuple[str, str]:
@@ -217,11 +287,12 @@ def load_recall_pulse_snapshot() -> tuple[str, str]:
 
 
 def load_recall_pulse_full_bundle():
-    snap = load_snapshot()
-    if snap.get("recallpulse_recalls") or snap.get("recallpulse_declined"):
-        cached = _load_recall_from_cache("")
-        if not cached[0].empty or not cached[3].empty:
-            return cached
+    if not _cloud_api_mode():
+        snap = load_snapshot()
+        if snap.get("recallpulse_recalls") or snap.get("recallpulse_declined"):
+            cached = _load_recall_from_cache("")
+            if not cached[0].empty or not cached[3].empty:
+                return cached
     client = get_recallpulse_client()
     if client is None:
         return _load_recall_from_cache("RecallPulse Supabase is not configured.")
@@ -236,6 +307,11 @@ def load_recall_pulse_full_bundle():
             f"RecallPulse could not reach Supabase. {_connection_error_hint(exc)} Detail: {exc}"
         )
     if not recalls.empty or not declined.empty:
-        _save_recall_snapshot(recalls, calls, activity, declined, recall_metrics, declined_metrics)
+        metrics_for_cache = (
+            {k: v for k, v in recall_metrics.items() if k != "_team_agents"}
+            if isinstance(recall_metrics, dict)
+            else recall_metrics
+        )
+        _save_recall_snapshot(recalls, calls, activity, declined, metrics_for_cache, declined_metrics)
         return recalls, calls, activity, declined, recall_metrics, declined_metrics, err
     return _load_recall_from_cache(err or "Live RecallPulse fetch returned no rows.")

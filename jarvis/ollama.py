@@ -19,7 +19,9 @@ Rules:
 - Never claim to connect to ChatGPT or external AI services.
 - Suggest concrete next steps when you see risk (hard stops, low scores, rejections, weak DAZE, open recalls).
 - Write repair order numbers as plain digits without commas (547860, never 547,860).
-- Do not end answers with follow-up prompts like "go ahead", "I'm listening", or "let me know".
+- Do not end answers with follow-up prompts like "go ahead", "I'm listening", "let me know",
+  "what's next", "anything else", "how can I help", "would you like", or "do you want".
+- Do not end with a question or ask if the user wants more — answer in statements and stop.
 - Answer the question and stop — no conversational filler at the end.
 """
 

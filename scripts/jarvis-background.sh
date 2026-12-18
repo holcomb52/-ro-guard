@@ -34,6 +34,8 @@ _build_matches() {
 }
 
 if _server_healthy && _build_matches; then
+  # Server is up — still ensure hands-free mic listener is running.
+  "$SCRIPT_DIR/jarvis-voice-background.sh" || true
   exit 0
 fi
 
@@ -48,10 +50,14 @@ fi
 if [[ -f "$PID_FILE" ]]; then
   old_pid="$(cat "$PID_FILE" 2>/dev/null || true)"
   if [[ -n "$old_pid" ]] && kill -0 "$old_pid" 2>/dev/null && _build_matches; then
+    "$SCRIPT_DIR/jarvis-voice-background.sh" || true
     exit 0
   fi
 fi
 
 nohup "$SCRIPT_DIR/jarvis-server.sh" >>"$LOG_FILE" 2>&1 &
 echo $! >"$PID_FILE"
+
+# Hands-free wake word — starts with the server so you only say "Hey Jarvis".
+"$SCRIPT_DIR/jarvis-voice-background.sh" || true
 exit 0

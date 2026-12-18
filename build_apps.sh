@@ -79,7 +79,7 @@ PLIST
 }
 
 MIC_PLIST='  <key>NSMicrophoneUsageDescription</key>
-  <string>JARVIS opens Terminal to listen for Hey Jarvis on this Mac only.</string>'
+  <string>JARVIS listens for Hey Jarvis on this Mac only — hands-free, no cloud.</string>'
 
 JARVIS_URL_PLIST='  <key>CFBundleURLTypes</key>
   <array>
@@ -95,12 +95,12 @@ JARVIS_URL_PLIST='  <key>CFBundleURLTypes</key>
 
 build_app "JARVIS Voice" "voice_launcher.sh" "com.roguard.jarvis.voice" "$MIC_PLIST" "false"
 build_app "JARVIS Browser" "browser_launcher.sh" "com.roguard.jarvis.browser" "$JARVIS_URL_PLIST" "true"
-build_app "JARVIS Background" "jarvis-background.sh" "com.roguard.jarvis.background" "" "true"
+build_app "JARVIS Background" "jarvis-background.sh" "com.roguard.jarvis.background" "$MIC_PLIST" "true"
 build_app "Stop JARVIS" "stop_launcher.sh" "com.roguard.jarvis.stop" "" "true"
 
 echo ""
 echo "Done. Double-click apps in:"
 echo "  $APPS"
 echo ""
-echo "JARVIS Voice.app now opens a Terminal window (uses Terminal microphone access)."
-echo "Say Hey Jarvis after you see: JARVIS is listening hands-free"
+echo "JARVIS Voice.app starts hands-free listening in the background."
+echo "Say Hey Jarvis — no clicks. Allow Microphone on first run if macOS asks."
